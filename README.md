@@ -225,6 +225,27 @@ Output paths get the same treatment. Extraction paths come from a bundle's `m_Co
 | `ExternalResolver` | Control how `PPtr` cross-file references resolve |
 | `TypeTreeGenerator` | Supply MonoBehaviour schemas from anywhere |
 
+## Source organization
+
+The implementation is grouped by responsibility:
+
+```text
+src/
+  assets/    Audio, meshes, objects, sprites, textures and packed vectors
+  formats/   Bundles, SerializedFiles, WebData, compression and encryption
+  schema/    TypeTrees, class databases, generators, enums and values
+  runtime/   Environment loading, dependencies, references and resources
+  export/    Asset extraction, renderer exports and shader exports
+  io/        Checked binary readers and writers
+  cli/       Argument parsing, command dispatch and command implementations
+  file.rs    The UnityFile format-detection entry point
+  lib.rs     Public modules and compatibility reexports
+```
+
+Each component's `mod.rs` exposes its API; private child modules hold focused implementations such as parsing, writing, vertex decoding, shared TypeTrees or source discovery. Unit tests live beside their component, with larger suites divided by behavior under `tests/`.
+
+Existing imports such as `unityrs::bundle::UnityBundle` and `unityrs::texture::parse_image_data` remain supported. The grouped paths, `unityrs::formats::bundle::UnityBundle` and `unityrs::assets::texture::parse_image_data`, refer to the same items. Add implementation code to the relevant subsystem and keep helper visibility within that component; separate parsing, writing and decoding when they evolve independently.
+
 ## Upstream tracking
 
 UnityPy changes since the initial port were reviewed through [`417d595`](https://github.com/K0lb3/UnityPy/commit/417d59522a998fdee9a9c2b29fe35f3063222457) (October 5, 2026). The review starts at [`79dfc74`](https://github.com/K0lb3/UnityPy/commit/79dfc74), the last upstream commit before this repository's initial commit; its TPK checksum matches the embedded database.
