@@ -37,6 +37,8 @@ pub struct BlockInfo {
     pub uncompressed_size: u32,
     pub compressed_size: u32,
     pub flags: u16,
+    /// Compressed-data offset relative to the block-data start (UnityFS v9+).
+    pub offset: Option<u64>,
 }
 
 /// Raw `(archive_flags, block_info_flags)` for UnityFS packing.
@@ -83,6 +85,10 @@ pub enum BundlePacker {
     /// LZ4 blocks with the block info stored at the end of the archive:
     /// archive flags `0x40 | 0x80 | 2` = 194, block flags `2`.
     Lz4,
+    /// LZ4HC-compatible blocks with the block info at the end: archive
+    /// flags `0x40 | 0x80 | 3` = 195, block flags `3`.
+    /// Uses the existing LZ4 encoder; codec 3 is wire-compatible with codec 2.
+    Lz4Hc,
     /// LZMA blocks with the block info in the header: archive flags
     /// `0x40 | 1` = 65, block flags `1`.
     Lzma,
@@ -356,6 +362,7 @@ impl UnityBundle {
                 uncompressed_size: 0,
                 compressed_size: 0,
                 flags: Compression::Lz4 as u16,
+                offset: None,
             }],
             entries: Vec::new(),
             format: BundleFormat::FileSystem {
@@ -548,6 +555,12 @@ impl UnityBundle {
                     | Compression::Lz4 as u32,
                 Compression::Lz4 as u16,
             ),
+            BundlePacker::Lz4Hc => BundlePackerFlags::new(
+                ARCHIVE_BLOCKS_AND_DIRECTORY_COMBINED
+                    | ARCHIVE_BLOCKS_INFO_AT_END
+                    | Compression::Lz4Hc as u32,
+                Compression::Lz4Hc as u16,
+            ),
             BundlePacker::Lzma => BundlePackerFlags::new(
                 ARCHIVE_BLOCKS_AND_DIRECTORY_COMBINED | Compression::Lzma as u32,
                 Compression::Lzma as u16,
@@ -566,6 +579,7 @@ impl UnityBundle {
             uncompressed_size: 0,
             compressed_size: 0,
             flags: flags.block_info_flags,
+            offset: None,
         });
         self.archive_flags = flags.archive_flags;
         self.blocks = blocks;
@@ -1022,7 +1036,7 @@ pub(crate) fn parse_seekable_unityfs<R: Read + Seek>(
     let block_info_hash = info_reader.read_bytes_fixed::<16>()?;
     let block_count = info_reader.read_count("bundle block count", limits.max_bundle_blocks)?;
     let minimum_block_bytes = block_count
-        .checked_mul(10)
+        .checked_mul(block_info_record_size(bundle_version))
         .ok_or(Error::Overflow("bundle block table size"))?;
     if minimum_block_bytes > info_reader.remaining() {
         return Err(Error::parse(format!(
@@ -1038,12 +1052,15 @@ pub(crate) fn parse_seekable_unityfs<R: Read + Seek>(
         let uncompressed_size = info_reader.read_u32()?;
         let compressed_size = info_reader.read_u32()?;
         let flags = info_reader.read_u16()?;
+        let offset = read_block_offset(&mut info_reader, bundle_version)?;
         let codec_id = (flags & u16::from(crate::compression::COMPRESSION_ID_MASK)) as u8;
-        ensure_bundle_codec_available(codec_id, codecs)?;
-        if flags & BLOCK_ENCRYPTED != 0 {
+        if uncompressed_size != 0 {
+            ensure_bundle_codec_available(codec_id, codecs)?;
+        }
+        if uncompressed_size != 0 && flags & BLOCK_ENCRYPTED != 0 {
             return Ok(SeekableBundleParse::BufferedFallback);
         }
-        if codec_id == Compression::Lzham as u8 {
+        if uncompressed_size != 0 && codec_id == Compression::Lzham as u8 {
             return Err(Error::unsupported(
                 "LZHAM-compressed blocks are not supported; Unity removed the codec",
             ));
@@ -1051,13 +1068,12 @@ pub(crate) fn parse_seekable_unityfs<R: Read + Seek>(
         total_uncompressed = total_uncompressed
             .checked_add(uncompressed_size as usize)
             .ok_or(Error::Overflow("bundle decompressed size"))?;
-        total_compressed = total_compressed
-            .checked_add(compressed_size as usize)
-            .ok_or(Error::Overflow("bundle compressed size"))?;
+        total_compressed = block_data_extent(total_compressed, compressed_size as usize, offset)?;
         blocks.push(BlockInfo {
             uncompressed_size,
             compressed_size,
             flags,
+            offset,
         });
     }
     check_limit(
@@ -1106,10 +1122,24 @@ pub(crate) fn parse_seekable_unityfs<R: Read + Seek>(
     ))?;
     let mut compressed_offset = data_start;
     for block in &blocks {
+        compressed_offset = block_data_start(data_start, compressed_offset, block.offset)?;
         let compressed_size = block.compressed_size as usize;
         let block_end = compressed_offset
             .checked_add(compressed_size)
             .ok_or(Error::Overflow("bundle compressed block range"))?;
+        if block.offset.is_some() {
+            reader.seek(SeekFrom::Start(
+                u64::try_from(compressed_offset)
+                    .map_err(|_| Error::Overflow("bundle block offset"))?,
+            ))?;
+        }
+        if block.uncompressed_size == 0 {
+            reader.seek(SeekFrom::Start(
+                u64::try_from(block_end).map_err(|_| Error::Overflow("bundle block offset"))?,
+            ))?;
+            compressed_offset = block_end;
+            continue;
+        }
         let codec_id = (block.flags & u16::from(crate::compression::COMPRESSION_ID_MASK)) as u8;
         match Compression::try_from(u32::from(codec_id))? {
             Compression::None => {
@@ -1374,7 +1404,7 @@ pub(crate) fn probe_file_system_entry_names<R: Read + Seek>(
     let _block_info_hash = info_reader.read_bytes_fixed::<16>()?;
     let block_count = info_reader.read_count("bundle block count", limits.max_bundle_blocks)?;
     let minimum_block_bytes = block_count
-        .checked_mul(10)
+        .checked_mul(block_info_record_size(bundle_version))
         .ok_or(Error::Overflow("bundle block table size"))?;
     if minimum_block_bytes > info_reader.remaining() {
         return Err(Error::parse(format!(
@@ -1388,9 +1418,13 @@ pub(crate) fn probe_file_system_entry_names<R: Read + Seek>(
         let uncompressed_size = info_reader.read_u32()? as usize;
         let compressed_size = info_reader.read_u32()? as usize;
         let flags = info_reader.read_u16()?;
+        let offset = read_block_offset(&mut info_reader, bundle_version)?;
         let codec_id = (flags & u16::from(crate::compression::COMPRESSION_ID_MASK)) as u8;
-        ensure_bundle_codec_available(codec_id, codecs)?;
-        if flags & BLOCK_ENCRYPTED != 0
+        if uncompressed_size != 0 {
+            ensure_bundle_codec_available(codec_id, codecs)?;
+        }
+        if uncompressed_size != 0
+            && flags & BLOCK_ENCRYPTED != 0
             && codec_id != Compression::None as u8
             && decryptor.is_none()
         {
@@ -1401,9 +1435,7 @@ pub(crate) fn probe_file_system_entry_names<R: Read + Seek>(
         total_uncompressed = total_uncompressed
             .checked_add(uncompressed_size)
             .ok_or(Error::Overflow("bundle probe decompressed size"))?;
-        total_compressed = total_compressed
-            .checked_add(compressed_size)
-            .ok_or(Error::Overflow("bundle probe compressed size"))?;
+        total_compressed = block_data_extent(total_compressed, compressed_size, offset)?;
     }
     check_limit(
         "bundle decompressed block data",
@@ -1462,6 +1494,50 @@ pub(crate) fn probe_file_system_entry_names<R: Read + Seek>(
         names.push(decode_preserved_text(name_bytes).0);
     }
     Ok(names)
+}
+
+fn block_info_record_size(bundle_version: u32) -> usize {
+    if bundle_version >= 9 { 18 } else { 10 }
+}
+
+fn read_block_offset(reader: &mut Reader<'_>, bundle_version: u32) -> Result<Option<u64>> {
+    if bundle_version >= 9 {
+        Ok(Some(reader.read_u64()?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn block_data_extent(
+    previous_end: usize,
+    compressed_size: usize,
+    offset: Option<u64>,
+) -> Result<usize> {
+    let start = match offset {
+        Some(offset) => {
+            usize::try_from(offset).map_err(|_| Error::Overflow("bundle block offset"))?
+        }
+        None => previous_end,
+    };
+    let end = start
+        .checked_add(compressed_size)
+        .ok_or(Error::Overflow("bundle compressed block range"))?;
+    Ok(previous_end.max(end))
+}
+
+fn block_data_start(
+    data_start: usize,
+    sequential_start: usize,
+    offset: Option<u64>,
+) -> Result<usize> {
+    match offset {
+        Some(offset) => data_start
+            .checked_add(
+                usize::try_from(offset).map_err(|_| Error::Overflow("bundle block offset"))?,
+            )
+            .ok_or(Error::Overflow("bundle compressed block range")),
+        None => Ok(sequential_start),
+    }
 }
 
 fn read_seek_cstring<R: Read>(reader: &mut R, max_len: usize) -> Result<Vec<u8>> {
@@ -1684,7 +1760,7 @@ fn parse_file_system(
     let block_info_hash = info_reader.read_bytes_fixed::<16>()?;
     let block_count = info_reader.read_count("bundle block count", limits.max_bundle_blocks)?;
     let minimum_block_bytes = block_count
-        .checked_mul(10)
+        .checked_mul(block_info_record_size(bundle_version))
         .ok_or(Error::Overflow("bundle block table size"))?;
     if minimum_block_bytes > info_reader.remaining() {
         return Err(Error::parse(format!(
@@ -1700,9 +1776,13 @@ fn parse_file_system(
         let uncompressed_size = info_reader.read_u32()?;
         let compressed_size = info_reader.read_u32()?;
         let flags = info_reader.read_u16()?;
+        let offset = read_block_offset(&mut info_reader, bundle_version)?;
         let codec_id = (flags & u16::from(crate::compression::COMPRESSION_ID_MASK)) as u8;
-        ensure_bundle_codec_available(codec_id, codecs)?;
-        if flags & BLOCK_ENCRYPTED != 0
+        if uncompressed_size != 0 {
+            ensure_bundle_codec_available(codec_id, codecs)?;
+        }
+        if uncompressed_size != 0
+            && flags & BLOCK_ENCRYPTED != 0
             && codec_id != Compression::None as u8
             && decryptor.is_none()
         {
@@ -1713,13 +1793,12 @@ fn parse_file_system(
         total_uncompressed = total_uncompressed
             .checked_add(uncompressed_size as usize)
             .ok_or(Error::Overflow("bundle decompressed size"))?;
-        total_compressed = total_compressed
-            .checked_add(compressed_size as usize)
-            .ok_or(Error::Overflow("bundle compressed size"))?;
+        total_compressed = block_data_extent(total_compressed, compressed_size as usize, offset)?;
         blocks.push(BlockInfo {
             uncompressed_size,
             compressed_size,
             flags,
+            offset,
         });
     }
     check_limit(
@@ -1765,12 +1844,17 @@ fn parse_file_system(
     )?;
     let mut compressed_offset = data_start;
     for (index, block) in blocks.iter().enumerate() {
+        compressed_offset = block_data_start(data_start, compressed_offset, block.offset)?;
         let end = compressed_offset
             .checked_add(block.compressed_size as usize)
             .ok_or(Error::Overflow("bundle compressed block range"))?;
         let compressed = raw.get(compressed_offset..end).ok_or_else(|| {
             Error::parse(format!("bundle block {index} range is outside the input"))
         })?;
+        if block.uncompressed_size == 0 {
+            compressed_offset = end;
+            continue;
+        }
         let codec_id = (block.flags & u16::from(crate::compression::COMPRESSION_ID_MASK)) as u8;
         let decrypted = if block.flags & BLOCK_ENCRYPTED != 0 && codec_id != Compression::None as u8
         {
@@ -2013,7 +2097,13 @@ fn write_file_system(
 
     let mut block_info_size = 16usize
         .checked_add(4)
-        .and_then(|size| size.checked_add(output_blocks.len().checked_mul(10)?))
+        .and_then(|size| {
+            size.checked_add(
+                output_blocks
+                    .len()
+                    .checked_mul(block_info_record_size(bundle.bundle_version))?,
+            )
+        })
         .and_then(|size| size.checked_add(4))
         .ok_or(Error::Overflow("bundle block-info size"))?;
     for entry in &bundle.entries {
@@ -2039,6 +2129,11 @@ fn write_file_system(
             "compressed bundle block size",
         )?)?;
         block_info.write_u16(block.flags)?;
+        if bundle.bundle_version >= 9 {
+            block_info.write_u64(
+                u64::try_from(block.offset).map_err(|_| Error::Overflow("bundle block offset"))?,
+            )?;
+        }
     }
     block_info.write_i32(usize_to_i32(
         bundle.entries.len(),
@@ -2075,7 +2170,7 @@ fn write_file_system(
     let uncompressed_info_size = usize_to_u32(uncompressed_info.len(), "bundle block-info size")?;
 
     let total_compressed_blocks = output_blocks.iter().try_fold(0usize, |sum, block| {
-        sum.checked_add(block.compressed.len())
+        sum.checked_add(block.stored_size)
             .ok_or(Error::Overflow("compressed bundle block data"))
     })?;
 
@@ -2129,6 +2224,10 @@ fn write_file_system(
         output.resize(output.len() + padding, 0);
         for block in &output_blocks {
             output.extend_from_slice(&block.compressed);
+            output.resize(
+                output.len() + (block.stored_size - block.compressed.len()),
+                0,
+            );
         }
         output.extend_from_slice(&compressed_info);
     } else {
@@ -2136,6 +2235,10 @@ fn write_file_system(
         output.resize(output.len() + padding, 0);
         for block in &output_blocks {
             output.extend_from_slice(&block.compressed);
+            output.resize(
+                output.len() + (block.stored_size - block.compressed.len()),
+                0,
+            );
         }
     }
     let size_end = size_offset
@@ -2297,6 +2400,8 @@ struct CompressedOutputBlock<'a> {
     uncompressed_size: u32,
     flags: u16,
     compressed: Cow<'a, [u8]>,
+    offset: usize,
+    stored_size: usize,
 }
 
 fn compress_output_blocks<'a>(
@@ -2330,8 +2435,14 @@ fn compress_output_blocks<'a>(
         }
         let uncompressed_size = usize_to_u32(bytes.len(), "bundle block size")?;
         let _ = usize_to_u32(compressed.len(), "compressed bundle block size")?;
+        let offset = encoded_total;
+        let stored_size = if bundle.bundle_version >= 9 {
+            align_value(compressed.len(), 16)?
+        } else {
+            compressed.len()
+        };
         encoded_total = encoded_total
-            .checked_add(compressed.len())
+            .checked_add(stored_size)
             .ok_or(Error::Overflow("compressed bundle block data"))?;
         check_limit(
             "compressed bundle block data",
@@ -2342,6 +2453,8 @@ fn compress_output_blocks<'a>(
             uncompressed_size,
             flags,
             compressed,
+            offset,
+            stored_size,
         });
     }
     Ok(output)
@@ -2733,6 +2846,180 @@ mod tests {
         streamed
     }
 
+    // Construct the record table independently of the bundle writer. Logical
+    // order differs from physical order, and the middle block has no output.
+    fn version_nine_offset_fixture(info_at_end: bool, first_offset: u64) -> Vec<u8> {
+        let mut info = Writer::new(ByteOrder::Big);
+        info.write_bytes(&[0; 16]).unwrap();
+        info.write_i32(3).unwrap();
+        for (uncompressed, compressed, flags, offset) in [
+            (3, 3, Compression::None as u16, first_offset),
+            (0, 1, Compression::Lzma as u16 | BLOCK_ENCRYPTED, 16),
+            (2, 2, Compression::None as u16, 0),
+        ] {
+            info.write_u32(uncompressed).unwrap();
+            info.write_u32(compressed).unwrap();
+            info.write_u16(flags).unwrap();
+            info.write_u64(offset).unwrap();
+        }
+        info.write_i32(1).unwrap();
+        info.write_i64(0).unwrap();
+        info.write_i64(5).unwrap();
+        info.write_u32(0).unwrap();
+        info.write_cstring("payload.resource").unwrap();
+        let info = info.into_inner();
+
+        let mut header = Writer::new(ByteOrder::Big);
+        header.write_cstring("UnityFS").unwrap();
+        header.write_u32(9).unwrap();
+        header.write_cstring("6000.3.0f1").unwrap();
+        header.write_cstring("6000.3.0f1").unwrap();
+        let size_offset = header.position();
+        header.write_i64(0).unwrap();
+        header.write_u32(info.len() as u32).unwrap();
+        header.write_u32(info.len() as u32).unwrap();
+        header
+            .write_u32(
+                ARCHIVE_BLOCKS_AND_DIRECTORY_COMBINED
+                    | ARCHIVE_ENCRYPTION_OLD_OR_BLOCK_INFO_PADDING
+                    | if info_at_end {
+                        ARCHIVE_BLOCKS_INFO_AT_END
+                    } else {
+                        0
+                    },
+            )
+            .unwrap();
+        header.align(16).unwrap();
+        if !info_at_end {
+            header.write_bytes(&info).unwrap();
+            header.align(16).unwrap();
+        }
+        let mut data = [0x55; 64];
+        data[..2].copy_from_slice(b"de");
+        data[32..35].copy_from_slice(b"abc");
+        header.write_bytes(&data).unwrap();
+        if info_at_end {
+            header.write_bytes(&info).unwrap();
+        }
+        let mut encoded = header.into_inner();
+        let size = encoded.len() as i64;
+        encoded[size_offset..size_offset + 8].copy_from_slice(&size.to_be_bytes());
+        encoded
+    }
+
+    #[test]
+    fn unityfs_v9_follows_offsets_and_skips_zero_output_blocks() {
+        for info_at_end in [false, true] {
+            let encoded = version_nine_offset_fixture(info_at_end, 32);
+            let mut parsed = assert_seekable_bundle_parity(encoded.clone());
+            assert_eq!(parsed.extract("payload.resource"), Some(&b"abcde"[..]));
+            assert_eq!(
+                parsed
+                    .blocks
+                    .iter()
+                    .map(|block| block.offset)
+                    .collect::<Vec<_>>(),
+                [Some(32), Some(16), Some(0)]
+            );
+            let names = probe_file_system_entry_names(
+                &mut Cursor::new(encoded),
+                Limits::default(),
+                None,
+                &CompressionCodecRegistry::default(),
+            )
+            .unwrap();
+            assert_eq!(names, ["payload.resource"]);
+
+            parsed
+                .entry_mut("payload.resource")
+                .unwrap()
+                .set_data(b"changed payload".to_vec());
+            let saved = parsed.save().unwrap();
+            let rebuilt = assert_seekable_bundle_parity(saved);
+            assert_eq!(rebuilt.bundle_version, 9);
+            assert_eq!(
+                rebuilt.extract("payload.resource"),
+                Some(&b"changed payload"[..])
+            );
+            assert!(
+                rebuilt
+                    .blocks
+                    .iter()
+                    .all(|block| block.offset.unwrap() % 16 == 0)
+            );
+        }
+    }
+
+    #[test]
+    fn unityfs_v9_rejects_offsets_outside_its_block_data() {
+        for info_at_end in [false, true] {
+            for offset in [64, u64::MAX] {
+                let encoded = version_nine_offset_fixture(info_at_end, offset);
+                assert!(UnityBundle::from_bytes(encoded.clone()).is_err());
+                assert!(
+                    parse_seekable_unityfs(
+                        &mut Cursor::new(encoded.clone()),
+                        Limits::default(),
+                        &CompressionCodecRegistry::default(),
+                    )
+                    .is_err()
+                );
+                assert!(
+                    probe_file_system_entry_names(
+                        &mut Cursor::new(encoded),
+                        Limits::default(),
+                        None,
+                        &CompressionCodecRegistry::default(),
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unityfs_lz4_chunk_boundaries_and_fallback_use_each_chunks_size() {
+        const CHUNK: usize = 0x20_000;
+        for version in [7, 9] {
+            for packer in [BundlePacker::Lz4, BundlePacker::Lz4Hc] {
+                // Incompressible leading data makes encoded offsets exceed a
+                // chunk; a compressible trailing chunk must still use LZ4.
+                let mut state = 0x1234_5678u32;
+                let mut payload = Vec::with_capacity(CHUNK * 3);
+                for _ in 0..CHUNK * 2 {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    payload.push(state as u8);
+                }
+                payload.resize(CHUNK * 3, 7);
+                let mut bundle = UnityBundle::new_unityfs(version, "6000.3.0f1", "6000.3.0f1");
+                bundle.entries = vec![BundleEntry::new("chunks.resource", 0, payload.clone())];
+                let parsed =
+                    assert_seekable_bundle_parity(bundle.save_with_packer(packer).unwrap());
+                assert_eq!(parsed.extract("chunks.resource"), Some(payload.as_slice()));
+                assert_eq!(parsed.blocks.len(), 3);
+                assert!(
+                    parsed
+                        .blocks
+                        .iter()
+                        .all(|block| block.uncompressed_size as usize == CHUNK)
+                );
+                assert_eq!(parsed.blocks[0].flags & 0x3f, 0);
+                assert_eq!(parsed.blocks[1].flags & 0x3f, 0);
+                let compressed_id = if packer == BundlePacker::Lz4 { 2 } else { 3 };
+                assert_eq!(parsed.blocks[2].flags & 0x3f, compressed_id);
+                if version >= 9 {
+                    assert_eq!(parsed.blocks[0].offset, Some(0));
+                    assert_eq!(parsed.blocks[1].offset, Some(CHUNK as u64));
+                    assert_eq!(parsed.blocks[2].offset, Some((CHUNK * 2) as u64));
+                } else {
+                    assert!(parsed.blocks.iter().all(|block| block.offset.is_none()));
+                }
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct TestCodec {
         chunk_size: usize,
@@ -3026,11 +3313,13 @@ mod tests {
                 uncompressed_size: 333,
                 compressed_size: 0,
                 flags: Compression::Lz4 as u16,
+                offset: None,
             },
             BlockInfo {
                 uncompressed_size: 367,
                 compressed_size: 0,
                 flags: Compression::Lz4 as u16,
+                offset: None,
             },
         ];
         let plain = bundle.save().unwrap();
@@ -3269,16 +3558,19 @@ mod tests {
                 uncompressed_size: 80_000,
                 compressed_size: 0,
                 flags: ARCHIVE_BLOCKS_AND_DIRECTORY_COMBINED as u16 | Compression::Lz4 as u16,
+                offset: None,
             },
             BlockInfo {
                 uncompressed_size: 90_000,
                 compressed_size: 0,
                 flags: Compression::None as u16,
+                offset: None,
             },
             BlockInfo {
                 uncompressed_size: 180_000,
                 compressed_size: 0,
                 flags: Compression::Lz4Hc as u16,
+                offset: None,
             },
         ];
         let mixed = assert_seekable_bundle_parity(base.save().unwrap());
@@ -3334,6 +3626,7 @@ mod tests {
             uncompressed_size: 0,
             compressed_size: 0,
             flags: u16::from(CODEC_ID),
+            offset: None,
         }];
         bundle.entries = vec![BundleEntry::new("custom.resource", 0, payload.clone())];
 
@@ -3431,6 +3724,7 @@ mod tests {
             uncompressed_size: 0,
             compressed_size: 0,
             flags: u16::from(CODEC_ID),
+            offset: None,
         }];
         bundle.entries = vec![BundleEntry::new("limited.resource", 0, vec![7; 32])];
         let saved = bundle.save_with_codecs(&good).unwrap();
@@ -3474,6 +3768,14 @@ mod tests {
                 3,
             ),
             (
+                BundlePacker::Lz4Hc,
+                ARCHIVE_BLOCKS_AND_DIRECTORY_COMBINED
+                    | ARCHIVE_BLOCKS_INFO_AT_END
+                    | Compression::Lz4Hc as u32,
+                Compression::Lz4Hc as u16,
+                3,
+            ),
+            (
                 BundlePacker::Lzma,
                 ARCHIVE_BLOCKS_AND_DIRECTORY_COMBINED | Compression::Lzma as u32,
                 Compression::Lzma as u16,
@@ -3503,11 +3805,13 @@ mod tests {
                 uncompressed_size: 100,
                 compressed_size: 0,
                 flags: 0x40 | Compression::Lz4 as u16,
+                offset: None,
             },
             BlockInfo {
                 uncompressed_size: 200,
                 compressed_size: 0,
                 flags: Compression::None as u16,
+                offset: None,
             },
         ];
         bundle.entries = vec![BundleEntry::new("CAB-original", 0, payload.clone())];
@@ -3606,11 +3910,13 @@ mod tests {
                 uncompressed_size: 500,
                 compressed_size: 0,
                 flags: Compression::Lz4 as u16,
+                offset: None,
             },
             BlockInfo {
                 uncompressed_size: 550,
                 compressed_size: 0,
                 flags: Compression::None as u16,
+                offset: None,
             },
         ];
 
@@ -3763,6 +4069,7 @@ mod tests {
             uncompressed_size: 0,
             compressed_size: 0,
             flags: Compression::None as u16,
+            offset: None,
         }];
         bundle.entries.push(entry("CAB-entry-z", 4, 0x35, 31));
         let mut encoded = bundle.save().unwrap();
@@ -3821,6 +4128,7 @@ mod tests {
             uncompressed_size: 16,
             compressed_size: 0,
             flags: Compression::None as u16,
+            offset: None,
         }];
         bundle.entries.push(entry("file", 4, 1, 16));
         let mut saved = bundle.save().unwrap();

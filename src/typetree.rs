@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 const ALIGN_BYTES: i32 = 0x4000;
 const MAX_CODEC_RECURSION_DEPTH: usize = 512;
+const SHARED_SUBTREE: i32 = 0x20;
 
 /// One TypeTree node.
 ///
@@ -118,6 +119,139 @@ fn split_unity_string(value: UnityString) -> (String, Vec<u8>) {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TypeTree {
     pub nodes: Vec<Node>,
+}
+
+/// A versioned `mhtt` TypeTree record used by SerializedFile format 23+.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeTreeNodeInfo {
+    /// Blob layout version, independent of the enclosing SerializedFile version.
+    pub version: u32,
+    pub tree: TypeTree,
+    pub ref_hashes: Vec<[u8; 16]>,
+}
+
+/// A hashed, optionally empty TypeTree record from SerializedFile format 23+.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeTreeNodeInfoHandler {
+    pub hash: [u8; 16],
+    pub info: Option<TypeTreeNodeInfo>,
+}
+
+impl TypeTreeNodeInfoHandler {
+    /// Reads one size-delimited record without consuming a following record.
+    pub fn read(reader: &mut Reader<'_>, limits: &Limits) -> Result<Self> {
+        let hash = reader.read_bytes_fixed::<16>()?;
+        let size = usize::try_from(reader.read_u32()?)
+            .map_err(|_| Error::Overflow("TypeTree record size"))?;
+        if size == 0 {
+            return Ok(Self { hash, info: None });
+        }
+        if size > limits.max_input_size {
+            return Err(Error::limit(
+                "TypeTree record size",
+                size,
+                limits.max_input_size,
+            ));
+        }
+        let mut record = Reader::new(reader.read_slice(size)?, reader.order);
+        if record.read_bytes_fixed::<4>()? != *b"mhtt" {
+            return Err(Error::parse("invalid TypeTree record magic"));
+        }
+        let version = u32::try_from(record.read_i32()?)
+            .map_err(|_| Error::parse("negative TypeTree record version"))?;
+        let tree = read_blob(&mut record, version, limits)?;
+        let count = usize::try_from(record.read_u32()?)
+            .map_err(|_| Error::Overflow("TypeTree reference hash count"))?;
+        if count > limits.max_collection_len {
+            return Err(Error::limit(
+                "TypeTree reference hashes",
+                count,
+                limits.max_collection_len,
+            ));
+        }
+        let bytes = count
+            .checked_mul(16)
+            .ok_or(Error::Overflow("TypeTree reference hashes"))?;
+        if bytes > record.remaining() {
+            return Err(Error::NotEnoughData {
+                offset: record.pos(),
+                need: bytes,
+                have: record.remaining(),
+            });
+        }
+        let mut ref_hashes = Vec::new();
+        ref_hashes
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Allocation {
+                kind: "TypeTree reference hashes",
+                requested: count,
+            })?;
+        for _ in 0..count {
+            ref_hashes.push(record.read_bytes_fixed::<16>()?);
+        }
+        require_consumed(&record, "TypeTree record")?;
+        Ok(Self {
+            hash,
+            info: Some(TypeTreeNodeInfo {
+                version,
+                tree,
+                ref_hashes,
+            }),
+        })
+    }
+
+    pub fn write(&self, writer: &mut Writer, limits: &Limits) -> Result<()> {
+        self.write_with_tree(writer, None, limits)
+    }
+
+    pub(crate) fn write_with_tree(
+        &self,
+        writer: &mut Writer,
+        tree: Option<&TypeTree>,
+        limits: &Limits,
+    ) -> Result<()> {
+        writer.write_bytes(&self.hash)?;
+        let size_offset = writer.position();
+        writer.write_u32(0)?;
+        let Some(info) = &self.info else {
+            return Ok(());
+        };
+        let start = writer.position();
+        writer.write_bytes(b"mhtt")?;
+        writer.write_i32(
+            i32::try_from(info.version).map_err(|_| Error::Overflow("TypeTree record version"))?,
+        )?;
+        write_blob(writer, tree.unwrap_or(&info.tree), info.version, limits)?;
+        if info.ref_hashes.len() > limits.max_collection_len {
+            return Err(Error::limit(
+                "TypeTree reference hashes",
+                info.ref_hashes.len(),
+                limits.max_collection_len,
+            ));
+        }
+        writer.write_u32(
+            u32::try_from(info.ref_hashes.len())
+                .map_err(|_| Error::Overflow("TypeTree reference hash count"))?,
+        )?;
+        for hash in &info.ref_hashes {
+            writer.write_bytes(hash)?;
+        }
+        let end = writer.position();
+        let size = end
+            .checked_sub(start)
+            .ok_or(Error::Overflow("TypeTree record size"))?;
+        if size > limits.max_input_size {
+            return Err(Error::limit(
+                "TypeTree record size",
+                size,
+                limits.max_input_size,
+            ));
+        }
+        writer.seek(size_offset)?;
+        writer
+            .write_u32(u32::try_from(size).map_err(|_| Error::Overflow("TypeTree record size"))?)?;
+        writer.seek(end)
+    }
 }
 
 impl TypeTree {
@@ -744,6 +878,197 @@ fn try_clone_string(value: &str, kind: &'static str) -> Result<String> {
     Ok(output)
 }
 
+pub(crate) fn clone_tree_with_limits(tree: &TypeTree, limits: &Limits) -> Result<TypeTree> {
+    let mut state = TreeExpansion {
+        shared: None,
+        active: Vec::new(),
+        nodes: 0,
+        limits,
+    };
+    Ok(TypeTree {
+        nodes: state.children(&tree.nodes, &[], 0)?,
+    })
+}
+
+pub(crate) fn resolve_shared_tree(
+    tree: &TypeTree,
+    hashes: &[[u8; 16]],
+    shared: &HashMap<[u8; 16], &TypeTreeNodeInfoHandler>,
+    limits: &Limits,
+) -> Result<TypeTree> {
+    let mut state = TreeExpansion {
+        shared: Some(shared),
+        active: Vec::new(),
+        nodes: 0,
+        limits,
+    };
+    Ok(TypeTree {
+        nodes: state.children(&tree.nodes, hashes, 0)?,
+    })
+}
+
+struct TreeExpansion<'a> {
+    shared: Option<&'a HashMap<[u8; 16], &'a TypeTreeNodeInfoHandler>>,
+    active: Vec<[u8; 16]>,
+    nodes: usize,
+    limits: &'a Limits,
+}
+
+impl TreeExpansion<'_> {
+    fn check_depth(&self, depth: usize) -> Result<()> {
+        if depth > self.limits.max_type_tree_depth {
+            return Err(Error::limit(
+                "shared TypeTree depth",
+                depth,
+                self.limits.max_type_tree_depth,
+            ));
+        }
+        // Alias roots do not add levels to the expanded tree, but still use
+        // stack frames while resolving. Bound that separately from tree depth.
+        let stack_depth = depth
+            .checked_add(self.active.len())
+            .ok_or(Error::Overflow("shared TypeTree recursion"))?;
+        if stack_depth > MAX_CODEC_RECURSION_DEPTH {
+            return Err(Error::limit(
+                "shared TypeTree recursion",
+                stack_depth,
+                MAX_CODEC_RECURSION_DEPTH,
+            ));
+        }
+        Ok(())
+    }
+
+    fn children(&mut self, nodes: &[Node], hashes: &[[u8; 16]], depth: usize) -> Result<Vec<Node>> {
+        self.check_depth(depth)?;
+        let minimum_count = self
+            .nodes
+            .checked_add(nodes.len())
+            .ok_or(Error::Overflow("expanded TypeTree nodes"))?;
+        if minimum_count > self.limits.max_type_tree_nodes {
+            return Err(Error::limit(
+                "expanded TypeTree nodes",
+                minimum_count,
+                self.limits.max_type_tree_nodes,
+            ));
+        }
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(nodes.len())
+            .map_err(|_| Error::Allocation {
+                kind: "expanded TypeTree nodes",
+                requested: nodes.len(),
+            })?;
+        for node in nodes {
+            self.nodes = self
+                .nodes
+                .checked_add(1)
+                .ok_or(Error::Overflow("expanded TypeTree nodes"))?;
+            if self.nodes > self.limits.max_type_tree_nodes {
+                return Err(Error::limit(
+                    "expanded TypeTree nodes",
+                    self.nodes,
+                    self.limits.max_type_tree_nodes,
+                ));
+            }
+            let children = if self.shared.is_some() && node.type_flags & SHARED_SUBTREE != 0 {
+                self.shared_children(node, hashes, depth)?
+            } else if node.children.is_empty() {
+                Vec::new()
+            } else {
+                self.children(
+                    &node.children,
+                    hashes,
+                    depth
+                        .checked_add(1)
+                        .ok_or(Error::Overflow("TypeTree depth"))?,
+                )?
+            };
+            result.push(Node {
+                type_name: try_clone_string(&node.type_name, "TypeTree type name")?,
+                name: try_clone_string(&node.name, "TypeTree node name")?,
+                byte_size: node.byte_size,
+                meta_flags: node.meta_flags,
+                children,
+                level: depth,
+                version: node.version,
+                type_flags: node.type_flags,
+                variable_count: node.variable_count,
+                index: node.index,
+                meta_flags_present: node.meta_flags_present,
+                ref_type_hash: node.ref_type_hash,
+                type_name_bytes: node
+                    .type_name_bytes
+                    .as_deref()
+                    .map(|bytes| copy_bytes(bytes, "TypeTree type bytes"))
+                    .transpose()?,
+                name_bytes: node
+                    .name_bytes
+                    .as_deref()
+                    .map(|bytes| copy_bytes(bytes, "TypeTree name bytes"))
+                    .transpose()?,
+                type_string_offset: node.type_string_offset,
+                name_string_offset: node.name_string_offset,
+            });
+        }
+        Ok(result)
+    }
+
+    fn shared_children(
+        &mut self,
+        node: &Node,
+        hashes: &[[u8; 16]],
+        depth: usize,
+    ) -> Result<Vec<Node>> {
+        let index = node
+            .ref_type_hash
+            .ok_or_else(|| Error::parse("shared TypeTree node has no reference index"))?;
+        let index = usize::try_from(index)
+            .map_err(|_| Error::Overflow("shared TypeTree reference index"))?;
+        let hash = *hashes.get(index).ok_or_else(|| {
+            Error::parse(format!(
+                "shared TypeTree reference index {index} is out of range"
+            ))
+        })?;
+        if self.active.contains(&hash) {
+            return Err(Error::parse("cyclic shared TypeTree reference"));
+        }
+        let handler = self
+            .shared
+            .and_then(|shared| shared.get(&hash))
+            .copied()
+            .ok_or_else(|| Error::parse("shared TypeTree reference hash is missing"))?;
+        let Some(info) = &handler.info else {
+            return Ok(Vec::new());
+        };
+        let [root] = info.tree.nodes.as_slice() else {
+            return Err(Error::parse(
+                "shared TypeTree requires exactly one root node",
+            ));
+        };
+        self.active.try_reserve(1).map_err(|_| Error::Allocation {
+            kind: "shared TypeTree reference stack",
+            requested: self.active.len().saturating_add(1),
+        })?;
+        self.active.push(hash);
+        self.check_depth(depth)?;
+        let result = if root.type_flags & SHARED_SUBTREE != 0 {
+            self.shared_children(root, &info.ref_hashes, depth)
+        } else if root.children.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.children(
+                &root.children,
+                &info.ref_hashes,
+                depth
+                    .checked_add(1)
+                    .ok_or(Error::Overflow("TypeTree depth"))?,
+            )
+        };
+        self.active.pop();
+        result
+    }
+}
+
 fn build_tree(flat: Vec<(usize, Node)>) -> Result<TypeTree> {
     let mut roots = Vec::new();
     let mut stack: Vec<Node> = Vec::new();
@@ -839,7 +1164,7 @@ pub fn write_blob(
     format_version: u32,
     limits: &Limits,
 ) -> Result<()> {
-    let flat = flatten_tree(tree, limits)?;
+    let flat = flatten_tree(tree, limits, true)?;
     let mut string_buffer = Vec::new();
     let mut occupied_string_bytes = Vec::new();
     let mut string_offsets: HashMap<&[u8], u32> = HashMap::new();
@@ -1054,7 +1379,11 @@ fn allocate_blob_string<'a>(
     Ok(offset)
 }
 
-fn flatten_tree<'a>(tree: &'a TypeTree, limits: &Limits) -> Result<Vec<(&'a Node, usize)>> {
+fn flatten_tree<'a>(
+    tree: &'a TypeTree,
+    limits: &Limits,
+    ignore_shared_children: bool,
+) -> Result<Vec<(&'a Node, usize)>> {
     let mut flat = Vec::new();
     let mut stack = Vec::new();
     stack
@@ -1086,6 +1415,9 @@ fn flatten_tree<'a>(tree: &'a TypeTree, limits: &Limits) -> Result<Vec<(&'a Node
             requested: flat.len().saturating_add(1),
         })?;
         flat.push((node, depth));
+        if ignore_shared_children && node.type_flags & SHARED_SUBTREE != 0 {
+            continue;
+        }
         stack
             .try_reserve(node.children.len())
             .map_err(|_| Error::Allocation {
@@ -1226,7 +1558,7 @@ pub fn write_old(
     format_version: u32,
     limits: &Limits,
 ) -> Result<()> {
-    let flat = flatten_tree(tree, limits)?;
+    let flat = flatten_tree(tree, limits, false)?;
     if tree.nodes.len() != 1 {
         return Err(Error::parse(
             "legacy TypeTree encoding requires exactly one root node",

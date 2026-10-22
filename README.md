@@ -46,7 +46,7 @@ $ unityrs extract Bundles/characters.bundle out --path-id
 wrote 388 files
 ```
 
-Extraction writes each asset to the path its AssetBundle recorded. `--no-container` names outputs by asset name instead, `--path-id` appends each Unity path ID, `--unknown` exports unrecognised objects as TypeTree JSON, `--strict` stops on the first export error, and `--fmod-python EXE` routes FSB audio through an external decoder. `repack` rewrites a container with `--packer original`, `none`, `lz4` or `lzma`.
+Extraction writes each asset to the path its AssetBundle recorded. `--no-container` names outputs by asset name instead, `--path-id` appends each Unity path ID, `--unknown` exports unrecognised objects as TypeTree JSON, `--strict` stops on the first export error, and `--fmod-python EXE` routes FSB audio through an external decoder. `repack` rewrites a container with `--packer original`, `none`, `lz4`, `lz4hc` or `lzma`. The `lz4hc` preset writes Unity's codec-3 flags using the existing LZ4 encoder; it does not select a higher compression level.
 
 ## Library
 
@@ -184,9 +184,9 @@ fn main() -> Result<()> {
 
 | Container | Read | Write |
 | --- | --- | --- |
-| `UnityFS` bundles — stored, LZ4, LZ4HC, LZMA blocks | yes | yes |
+| `UnityFS` bundles — stored, LZ4, LZ4HC, LZMA blocks, including v9 block offsets | yes | yes |
 | Legacy `UnityWeb` / `UnityRaw`, pre-v6 streamed levels, v6 block-and-directory | yes | yes |
-| `SerializedFile` (`.assets`, `CAB-*`, `level*`, `globalgamemanagers`), both byte orders | yes | yes |
+| `SerializedFile` (`.assets`, `CAB-*`, `level*`, `globalgamemanagers`), both byte orders, including v23 TypeTree records and v26 shared subtrees | yes | yes |
 | `UnityWebData` / `TuanjieWebData` WebGL archives — raw, gzip, Brotli | yes | yes |
 | ZIP (deflate, deflate64, bzip2, zstd), APKs, directories, split file groups | yes | yes |
 | Unity China (UnityCN) encrypted bundles | with a key | as plain bundles |
@@ -205,7 +205,7 @@ Containers nest, and so does the reader: a bundle inside a WebData archive insid
 
 A complete TypeTree codec sits under all of it: any object decodes into a `Value` tree and re-serializes through the same tree, preserving field order, duplicate names and alignment. For files built without type trees, an embedded TPK class database supplies built-in schemas by class ID and Unity version — 368 named Unity class IDs and 78 `TextureFormat` values are known. Bundles whose script schemas were stripped can be given their own through the `TypeTreeGenerator` trait, either from JSON you supply or from managed DLLs via a `TypeTreeGeneratorAPI` subprocess.
 
-**Textures decode** from BC1–BC7, ETC1/ETC2, EAC, ATC, PVRTC, ASTC 4×4 through 12×12 including HDR, Crunch, and the uncompressed integer, half and float layouts. Switch textures are de-swizzled from block-linear order; Xbox 360 textures are byte-swapped. **Encoding** covers the uncompressed layouts everywhere, plus DXT, BC4/BC5/BC7, ETC1/ETC2 and every ASTC block size through vendored `etcpak`, `bc7enc_rdo` and Arm `astcenc` on little-endian x86-64 and AArch64.
+**Textures decode** from BC1–BC7, ETC1/ETC2, EAC, ATC, PVRTC, ASTC 4×4 through 12×12, Crunch, and the uncompressed integer, half and float layouts. ASTC HDR uses Arm `astcenc` with its HDR profile on little-endian x86-64 and AArch64 on Linux, macOS and Windows; other targets return `Error::Unsupported` for HDR formats. Switch textures are de-swizzled from block-linear order; Xbox 360 textures are byte-swapped. **Encoding** covers the uncompressed layouts everywhere, plus DXT, BC4/BC5/BC7, ETC1/ETC2 and every ASTC block size through vendored `etcpak`, `bc7enc_rdo` and Arm `astcenc` on little-endian x86-64 and AArch64.
 
 ## Parsing untrusted input
 
@@ -225,6 +225,12 @@ Output paths get the same treatment. Extraction paths come from a bundle's `m_Co
 | `ExternalResolver` | Control how `PPtr` cross-file references resolve |
 | `TypeTreeGenerator` | Supply MonoBehaviour schemas from anywhere |
 
+## Upstream tracking
+
+UnityPy changes since the initial port were reviewed through [`417d595`](https://github.com/K0lb3/UnityPy/commit/417d59522a998fdee9a9c2b29fe35f3063222457) (October 5, 2026). The review starts at [`79dfc74`](https://github.com/K0lb3/UnityPy/commit/79dfc74), the last upstream commit before this repository's initial commit; its TPK checksum matches the embedded database.
+
+The applicable updates add the newer SerializedFile and UnityFS layouts, the `lz4hc` preset, correct ASTC HDR endpoint decoding, and handling for meshes without indices. ZIP entries were already decompressed before parsing, and compression already handled exact chunk boundaries. The October TPK rebuild changes its creation timestamp and compressed representation; its schema data matches the embedded database.
+
 ## Building
 
 ```console
@@ -232,7 +238,7 @@ $ cargo build --release      # binary at target/release/unityrs
 $ cargo test --all-features
 ```
 
-The one feature, `audio-fsb5`, is on by default and pulls in `fsbex` and `vorbis_rs` for the built-in FSB5 decoder; the crate builds with `--no-default-features`. Compressed-texture encoding is selected by target rather than by feature — little-endian x86-64 or AArch64 on Linux, macOS or Windows pulls in the encoder crates, and elsewhere `BuiltinTextureEncoder::is_available()` returns `false` while uncompressed formats still encode. Everything else is portable Rust and runs on either endianness.
+The one feature, `audio-fsb5`, is on by default and pulls in `fsbex` and `vorbis_rs` for the built-in FSB5 decoder; the crate builds with `--no-default-features`. Compressed-texture encoding and ASTC HDR decoding are selected by target rather than by feature — little-endian x86-64 or AArch64 on Linux, macOS or Windows pulls in the native codec crates, and elsewhere `BuiltinTextureEncoder::is_available()` returns `false` while uncompressed formats still encode. The remaining format support is portable Rust and runs on either endianness.
 
 Built on [`texture2ddecoder`](https://crates.io/crates/texture2ddecoder), [`fsbex`](https://crates.io/crates/fsbex), [`vorbis_rs`](https://crates.io/crates/vorbis_rs), [`image`](https://crates.io/crates/image), [`lz4_flex`](https://crates.io/crates/lz4_flex), [`lzma-rs`](https://crates.io/crates/lzma-rs), [`lzma-rust2`](https://crates.io/crates/lzma-rust2), [`flate2`](https://crates.io/crates/flate2), [`brotli`](https://crates.io/crates/brotli) and [`zip`](https://crates.io/crates/zip).
 

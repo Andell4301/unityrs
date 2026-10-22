@@ -333,9 +333,10 @@ fn optional_packer(flags: &ParsedFlags) -> Result<Option<BundlePacker>> {
                 "original" => Ok(BundlePacker::Original),
                 "none" => Ok(BundlePacker::None),
                 "lz4" => Ok(BundlePacker::Lz4),
+                "lz4hc" => Ok(BundlePacker::Lz4Hc),
                 "lzma" => Ok(BundlePacker::Lzma),
                 _ => Err(Error::parse(format!(
-                    "unknown packer {value:?}; expected original, none, lz4, or lzma"
+                    "unknown packer {value:?}; expected original, none, lz4, lz4hc, or lzma"
                 ))),
             }
         })
@@ -402,7 +403,7 @@ fn print_help() {
          --fmod-python EXE  Decode FSB audio with fmod_toolkit via EXE\n  \
          --overwrite     Replace files and reuse paths for colliding assets\n\n\
          Repack options:\n  \
-         --packer MODE   original, none, lz4, or lzma (default: parsed settings)\n  \
+         --packer MODE   original, none, lz4, lz4hc, or lzma (default: parsed settings)\n  \
          --overwrite     Replace an existing output file\n\n\
          Shared options:\n  \
          --key HEX       128-bit Unity China AssetBundle key (32 hex digits)",
@@ -462,6 +463,7 @@ mod tests {
             ("original", BundlePacker::Original),
             ("none", BundlePacker::None),
             ("lz4", BundlePacker::Lz4),
+            ("lz4hc", BundlePacker::Lz4Hc),
             ("lzma", BundlePacker::Lzma),
         ] {
             let flags = vec![("--packer".to_owned(), Some(OsString::from(name)))];

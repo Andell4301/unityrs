@@ -1105,6 +1105,10 @@ fn decode_compressed(
     let height_usize = usize::try_from(height).map_err(|_| Error::Overflow("texture height"))?;
     let pixels = pixel_count(width, height)?;
 
+    if is_astc_hdr(texture_format) {
+        return decode_astc_hdr(data, width, height, texture_format);
+    }
+
     if is_independent_block_format(texture_format) {
         let rgba_len = pixels
             .checked_mul(4)
@@ -1145,6 +1149,112 @@ fn decode_compressed(
     })?;
 
     words_to_rgba(width, height, &decoded)
+}
+
+fn is_astc_hdr(format: TextureFormat) -> bool {
+    matches!(
+        format,
+        TextureFormat::ASTC_HDR_4X4
+            | TextureFormat::ASTC_HDR_5X5
+            | TextureFormat::ASTC_HDR_6X6
+            | TextureFormat::ASTC_HDR_8X8
+            | TextureFormat::ASTC_HDR_10X10
+            | TextureFormat::ASTC_HDR_12X12
+    )
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+std::thread_local! {
+    static ASTC_HDR_CONTEXTS: std::cell::RefCell<
+        std::collections::HashMap<(usize, usize), ctt_astcenc::Context>
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn decode_astc_hdr(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+) -> Result<RgbaImage> {
+    let block_size = astc_block_size(format)
+        .ok_or_else(|| Error::unsupported(format!("ASTC HDR block size for {format}")))?;
+    let rgba_len = pixel_count(width, height)?
+        .checked_mul(4)
+        .ok_or(Error::Overflow("ASTC HDR output size"))?;
+    let mut rgba = allocate_bytes(rgba_len, "ASTC HDR output")?;
+    let mut planes = [rgba.as_mut_ptr().cast::<std::ffi::c_void>()];
+    let mut image = ctt_astcenc::astcenc_image {
+        dim_x: width,
+        dim_y: height,
+        dim_z: 1,
+        data_type: ctt_astcenc::astcenc_type_ASTCENC_TYPE_U8,
+        data: planes.as_mut_ptr(),
+    };
+    let swizzle = ctt_astcenc::astcenc_swizzle {
+        r: ctt_astcenc::astcenc_swz_ASTCENC_SWZ_R,
+        g: ctt_astcenc::astcenc_swz_ASTCENC_SWZ_G,
+        b: ctt_astcenc::astcenc_swz_ASTCENC_SWZ_B,
+        a: ctt_astcenc::astcenc_swz_ASTCENC_SWZ_A,
+    };
+    ASTC_HDR_CONTEXTS.with(|contexts| {
+        let mut contexts = contexts
+            .try_borrow_mut()
+            .map_err(|_| Error::stream("ASTC HDR decoder context is already borrowed"))?;
+        let context = match contexts.entry(block_size) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                // The HDR profile accepts HDR endpoint modes and FP16 constant
+                // colors. USE_DECODE_UNORM8 is valid only for LDR profiles.
+                let config = ctt_astcenc::config_init(
+                    ctt_astcenc::astcenc_profile_ASTCENC_PRF_HDR,
+                    block_size.0 as u32,
+                    block_size.1 as u32,
+                    1,
+                    ctt_astcenc::ASTCENC_PRE_EXHAUSTIVE,
+                    ctt_astcenc::ASTCENC_FLG_DECOMPRESS_ONLY,
+                )
+                .map_err(|error| {
+                    Error::stream(format!("failed to configure ASTC HDR decoder: {error}"))
+                })?;
+                let context = ctt_astcenc::Context::new(&config).map_err(|error| {
+                    Error::stream(format!("failed to create ASTC HDR decoder: {error}"))
+                })?;
+                entry.insert(context)
+            }
+        };
+        context
+            .decompress_reset()
+            .map_err(|error| Error::stream(format!("failed to reset ASTC HDR decoder: {error}")))?;
+        context
+            .decompress(data, &mut image, &swizzle)
+            .map_err(|error| Error::stream(format!("failed to decode ASTC HDR texture: {error}")))
+    })?;
+    image_from_rgba(width, height, rgba)
+}
+
+#[cfg(not(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+)))]
+fn decode_astc_hdr(
+    _data: &[u8],
+    _width: u32,
+    _height: u32,
+    format: TextureFormat,
+) -> Result<RgbaImage> {
+    Err(Error::unsupported(format!(
+        "ASTC HDR decoder for {format} on this target"
+    )))
 }
 
 fn is_independent_block_format(texture_format: TextureFormat) -> bool {
@@ -2847,22 +2957,16 @@ mod tests {
             TextureFormat::ETC2_RGBA8,
             TextureFormat::ASTC_RGB_4X4,
             TextureFormat::ASTC_RGBA_4X4,
-            TextureFormat::ASTC_HDR_4X4,
             TextureFormat::ASTC_RGB_5X5,
             TextureFormat::ASTC_RGBA_5X5,
-            TextureFormat::ASTC_HDR_5X5,
             TextureFormat::ASTC_RGB_6X6,
             TextureFormat::ASTC_RGBA_6X6,
-            TextureFormat::ASTC_HDR_6X6,
             TextureFormat::ASTC_RGB_8X8,
             TextureFormat::ASTC_RGBA_8X8,
-            TextureFormat::ASTC_HDR_8X8,
             TextureFormat::ASTC_RGB_10X10,
             TextureFormat::ASTC_RGBA_10X10,
-            TextureFormat::ASTC_HDR_10X10,
             TextureFormat::ASTC_RGB_12X12,
             TextureFormat::ASTC_RGBA_12X12,
-            TextureFormat::ASTC_HDR_12X12,
         ];
 
         for (format_index, texture_format) in formats.into_iter().enumerate() {
@@ -3251,6 +3355,99 @@ mod tests {
     }
 
     #[test]
+    fn astc_hdr_constant_blocks_decode_float_colors_and_clamp() {
+        if !BuiltinTextureEncoder::is_available() {
+            return;
+        }
+        let mut block = [0xff_u8; 16];
+        block[0] = 0xfc;
+        for (bytes, channel) in block[8..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip([2.0, 0.5, 0.1, 1.0])
+        {
+            bytes.copy_from_slice(&f16::from_f32(channel).to_le_bytes());
+        }
+        for format in [
+            TextureFormat::ASTC_HDR_4X4,
+            TextureFormat::ASTC_HDR_5X5,
+            TextureFormat::ASTC_HDR_6X6,
+            TextureFormat::ASTC_HDR_8X8,
+            TextureFormat::ASTC_HDR_10X10,
+            TextureFormat::ASTC_HDR_12X12,
+        ] {
+            let (width, height) = astc_block_size(format).unwrap();
+            let image = decode_raw_test(&block, width as u32 - 1, height as u32 - 1, format);
+            assert!(
+                image.pixels().all(|pixel| pixel.0 == [255, 128, 25, 255]),
+                "{format}"
+            );
+        }
+    }
+
+    #[test]
+    fn astc_hdr_endpoint_blocks_decode_gradients_and_clamp() {
+        if !BuiltinTextureEncoder::is_available() {
+            return;
+        }
+        // astcenc HDR profile, quality 100, F32 input: R = 2*(x+1)/width,
+        // G = R/2, B = 0.1, A = 1. These exercise HDR endpoint modes,
+        // separately from the floating-point constant-color block above.
+        // The single-block gradient incurs up to 18 levels of quantization.
+        for (format, block) in [
+            (
+                TextureFormat::ASTC_HDR_4X4,
+                [143, 99, 1, 192, 33, 138, 0, 66, 0, 0, 0, 0, 0, 23, 160, 5],
+            ),
+            (
+                TextureFormat::ASTC_HDR_5X5,
+                [
+                    33, 98, 1, 202, 32, 138, 0, 184, 0, 0, 0, 108, 130, 122, 108, 89,
+                ],
+            ),
+            (
+                TextureFormat::ASTC_HDR_6X6,
+                [
+                    131, 98, 1, 212, 32, 138, 0, 174, 0, 0, 32, 222, 6, 16, 111, 3,
+                ],
+            ),
+            (
+                TextureFormat::ASTC_HDR_8X8,
+                [
+                    131, 99, 1, 112, 16, 98, 0, 52, 152, 248, 62, 3, 24, 155, 62, 3,
+                ],
+            ),
+            (
+                TextureFormat::ASTC_HDR_10X10,
+                [6, 98, 1, 244, 16, 98, 0, 19, 127, 59, 21, 6, 127, 59, 21, 6],
+            ),
+            (
+                TextureFormat::ASTC_HDR_12X12,
+                [
+                    6, 98, 1, 248, 16, 98, 0, 18, 127, 59, 29, 6, 127, 59, 21, 14,
+                ],
+            ),
+        ] {
+            let (width, height) = astc_block_size(format).unwrap();
+            let image = decode_raw_test(&block, width as u32, height as u32, format);
+            for (x, _, pixel) in image.enumerate_pixels() {
+                let red = 2.0 * (x + 1) as f32 / width as f32;
+                let expected = [red, red / 2.0, 0.1, 1.0].map(unit_f32_to_u8);
+                for (got, expected) in pixel.0.into_iter().zip(expected) {
+                    assert!(got.abs_diff(expected) <= 18, "{format} x={x}: {pixel:?}");
+                }
+            }
+            assert_eq!(image.get_pixel(width as u32 - 1, 0).0[0], 255);
+            // A cached context must reset before decoding another image.
+            assert_eq!(
+                decode_raw_test(&block, width as u32, height as u32, format),
+                image
+            );
+        }
+    }
+
+    #[test]
     fn rejects_truncated_or_invalid_layouts() {
         assert!(
             parse_image_data(
@@ -3363,6 +3560,27 @@ mod tests {
         let error = image_to_texture2d(
             &image,
             TextureFormat::DXT1,
+            BuildTarget::UNKNOWN_PLATFORM,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)));
+    }
+
+    #[cfg(not(all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )))]
+    #[test]
+    fn unavailable_astc_hdr_decoder_is_typed_unsupported() {
+        let error = parse_image_data(
+            &[0; 16],
+            4,
+            4,
+            TextureFormat::ASTC_HDR_4X4,
+            NO_VERSION,
             BuildTarget::UNKNOWN_PLATFORM,
             None,
             false,

@@ -152,6 +152,10 @@ impl Mesh {
         let mut total_triangles = 0usize;
         for submesh in &self.submeshes {
             let indices = self.submesh_indices(submesh)?;
+            if indices.is_empty() {
+                groups.push(Vec::new());
+                continue;
+            }
             let capacity = triangle_capacity(submesh.topology, indices.len())?;
             let mut triangles = reserve_vec(capacity, "mesh triangles")?;
             self.visit_submesh_triangles(submesh, indices, |triangle| {
@@ -310,6 +314,15 @@ impl Mesh {
     }
 
     fn submesh_indices<'a>(&'a self, submesh: &SubMesh) -> Result<&'a [u32]> {
+        if self.index_buffer.is_empty() {
+            return if submesh.index_count == 0 {
+                Ok(&[])
+            } else {
+                Err(Error::parse(
+                    "submesh has indices, but the mesh has no index buffer",
+                ))
+            };
+        }
         let index_size = if self.use_16_bit_indices { 2 } else { 4 };
         if !submesh.first_byte.is_multiple_of(index_size) {
             return Err(Error::parse(format!(
@@ -338,6 +351,9 @@ impl Mesh {
     where
         F: FnMut([u32; 3]) -> Result<()>,
     {
+        if indices.is_empty() {
+            return Ok(0);
+        }
         let mut count = 0usize;
         let mut emit = |triangle| -> Result<()> {
             visit(triangle)?;
@@ -2708,6 +2724,48 @@ mod tests {
             mesh.triangles().unwrap(),
             vec![vec![[1, 2, 3], [4, 3, 1]], vec![[0, 1, 2], [0, 2, 3]]]
         );
+    }
+
+    fn mesh_without_indices(submeshes: Vec<Value>) -> Mesh {
+        let mut fields = empty_mesh_fields("Placeholder", Vec::new(), submeshes);
+        fields.push(Field::new(
+            "m_Vertices",
+            Value::Array(vec![Value::Array(vec![float(1.0), float(2.0), float(3.0)])]),
+        ));
+        Mesh::from_value(
+            &Value::Struct(fields),
+            &version("2020.3.0f1"),
+            ByteOrder::Little,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn vertices_without_submeshes_or_indices_export_without_faces() {
+        let mesh = mesh_without_indices(Vec::new());
+        assert!(mesh.triangles().unwrap().is_empty());
+        let obj = mesh.export_obj(None).unwrap();
+        assert!(obj.contains("\nv -1 2 3\n"));
+        assert!(!obj.contains("\nf "));
+    }
+
+    #[test]
+    fn missing_index_buffer_accepts_empty_submeshes_with_unused_offsets() {
+        let mut empty = submesh(MeshTopology::TRIANGLES, 0);
+        empty.set("firstByte", uint(123));
+        let mesh = mesh_without_indices(vec![empty, submesh(MeshTopology::LINES, 0)]);
+        assert_eq!(mesh.triangles().unwrap(), vec![Vec::<[u32; 3]>::new(); 2]);
+        let obj = mesh.export_obj(None).unwrap();
+        assert!(obj.contains("\nv -1 2 3\n"));
+        assert!(!obj.contains("\nf "));
+    }
+
+    #[test]
+    fn missing_index_buffer_rejects_submeshes_that_declare_indices() {
+        let mesh = mesh_without_indices(vec![submesh(MeshTopology::TRIANGLES, 3)]);
+        assert!(mesh.triangles().is_err());
+        assert!(mesh.export_obj(None).is_err());
     }
 
     #[test]

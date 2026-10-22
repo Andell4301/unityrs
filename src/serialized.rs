@@ -7,7 +7,7 @@ use crate::object::ObjectRef;
 use crate::reader::{ByteOrder, Reader};
 use crate::tpk;
 use crate::tpk::TypeTreeDatabase;
-use crate::typetree::{self, TypeTree};
+use crate::typetree::{self, TypeTree, TypeTreeNodeInfoHandler};
 use crate::value::{UnityString, Value};
 use crate::version::UnityVersion;
 use crate::writer::Writer;
@@ -58,8 +58,14 @@ pub struct SerializedType {
     pub script_type_index: i16,
     pub script_id: Option<[u8; 16]>,
     pub old_type_hash: Option<[u8; 16]>,
-    /// TypeTree stored in the file metadata.
+    /// TypeTree stored in the file metadata, with format 26+ shared children
+    /// expanded for reading. Edit shared schemas through
+    /// [`SerializedFile::shared_subtrees`]; expanded children are derived and
+    /// are omitted from this type's serialized blob.
     pub tree: Option<TypeTree>,
+    /// Format 23+ record metadata and original tree. Saving uses `tree` for
+    /// editable nodes and retains this record's hash, blob version and references.
+    pub node_info_handler: Option<TypeTreeNodeInfoHandler>,
     /// Built-in TypeTree loaded from the bundled TPK.
     pub fallback_tree: Option<TypeTree>,
     pub class_name: Option<UnityString>,
@@ -137,6 +143,9 @@ pub struct SerializedFile {
     pub script_types: Vec<LocalSerializedObjectIdentifier>,
     pub externals: Vec<FileIdentifier>,
     pub ref_types: Vec<SerializedType>,
+    /// Format 26+ shared TypeTree records, retained in file order. Changes to
+    /// these schemas take effect in resolved type trees after saving and loading.
+    pub shared_subtrees: Vec<TypeTreeNodeInfoHandler>,
     pub user_information: Option<UnityString>,
     pub unknown: i64,
     pub big_id_enabled: bool,
@@ -455,6 +464,17 @@ impl SerializedFile {
                     true,
                     self.limits,
                 )?;
+            }
+        }
+
+        if format_version >= 26 {
+            write_len_i32(
+                &mut metadata,
+                self.shared_subtrees.len(),
+                "shared subtree count",
+            )?;
+            for handler in &self.shared_subtrees {
+                handler.write(&mut metadata, &self.limits)?;
             }
         }
 
@@ -793,7 +813,7 @@ fn parse_serialized_source(
         externals.push(read_external(&mut reader, format_version, limits)?);
     }
 
-    let ref_types = if format_version >= 20 {
+    let mut ref_types = if format_version >= 20 {
         let ref_count = read_count(
             &mut reader,
             "reference type count",
@@ -811,6 +831,46 @@ fn parse_serialized_source(
             )?);
         }
         refs
+    } else {
+        Vec::new()
+    };
+
+    let shared_subtrees = if format_version >= 26 {
+        let count = read_count(
+            &mut reader,
+            "shared subtree count",
+            limits.max_collection_len,
+            20,
+        )?;
+        let mut subtrees = reserve_vec(count, "shared TypeTrees")?;
+        for _ in 0..count {
+            subtrees.push(TypeTreeNodeInfoHandler::read(&mut reader, &limits)?);
+        }
+        let mut by_hash = HashMap::new();
+        by_hash.try_reserve(count).map_err(|_| Error::Allocation {
+            kind: "shared TypeTree index",
+            requested: count,
+        })?;
+        for subtree in &subtrees {
+            if by_hash.insert(subtree.hash, subtree).is_some() {
+                return Err(Error::parse("duplicate shared TypeTree hash"));
+            }
+        }
+        for serialized_type in types.iter_mut().chain(ref_types.iter_mut()) {
+            if let Some(info) = serialized_type
+                .node_info_handler
+                .as_ref()
+                .and_then(|handler| handler.info.as_ref())
+            {
+                serialized_type.tree = Some(typetree::resolve_shared_tree(
+                    &info.tree,
+                    &info.ref_hashes,
+                    &by_hash,
+                    &limits,
+                )?);
+            }
+        }
+        subtrees
     } else {
         Vec::new()
     };
@@ -851,6 +911,7 @@ fn parse_serialized_source(
         script_types,
         externals,
         ref_types,
+        shared_subtrees,
         user_information,
         unknown,
         big_id_enabled,
@@ -896,11 +957,21 @@ fn read_serialized_type(
     let mut namespace = None;
     let mut assembly_name = None;
     let mut type_dependencies = None;
+    let mut node_info_handler = None;
     let tree = if enable_type_tree {
-        let tree = if format_version >= 12 || format_version == 10 {
-            typetree::read_blob(reader, format_version, &limits)?
+        let tree = if format_version >= 23 {
+            let handler = TypeTreeNodeInfoHandler::read(reader, &limits)?;
+            let tree = handler
+                .info
+                .as_ref()
+                .map(|info| typetree::clone_tree_with_limits(&info.tree, &limits))
+                .transpose()?;
+            node_info_handler = Some(handler);
+            tree
+        } else if format_version >= 12 || format_version == 10 {
+            Some(typetree::read_blob(reader, format_version, &limits)?)
         } else {
-            typetree::read_old(reader, format_version, &limits)?
+            Some(typetree::read_old(reader, format_version, &limits)?)
         };
 
         if format_version >= 21 {
@@ -928,7 +999,7 @@ fn read_serialized_type(
                 type_dependencies = Some(dependencies);
             }
         }
-        Some(tree)
+        tree
     } else {
         None
     };
@@ -940,6 +1011,7 @@ fn read_serialized_type(
         script_id,
         old_type_hash,
         tree,
+        node_info_handler,
         fallback_tree: None,
         class_name,
         namespace,
@@ -983,13 +1055,25 @@ fn write_serialized_type(
     }
 
     if enable_type_tree {
-        let tree = serialized_type.tree.as_ref().ok_or_else(|| {
-            Error::parse("TypeTree-enabled SerializedFile has a type without an embedded tree")
-        })?;
-        if format_version >= 12 || format_version == 10 {
-            typetree::write_blob(writer, tree, format_version, &limits)?;
+        if format_version >= 23 {
+            let handler = serialized_type.node_info_handler.as_ref().ok_or_else(|| {
+                Error::parse("format 23+ serialized type is missing its TypeTree record")
+            })?;
+            if handler.info.is_some() != serialized_type.tree.is_some() {
+                return Err(Error::parse(
+                    "TypeTree record payload and editable tree disagree about whether a tree is present",
+                ));
+            }
+            handler.write_with_tree(writer, serialized_type.tree.as_ref(), &limits)?;
         } else {
-            typetree::write_old(writer, tree, format_version, &limits)?;
+            let tree = serialized_type.tree.as_ref().ok_or_else(|| {
+                Error::parse("TypeTree-enabled SerializedFile has a type without an embedded tree")
+            })?;
+            if format_version >= 12 || format_version == 10 {
+                typetree::write_blob(writer, tree, format_version, &limits)?;
+            } else {
+                typetree::write_old(writer, tree, format_version, &limits)?;
+            }
         }
 
         if format_version >= 21 {
@@ -1514,6 +1598,7 @@ mod tests {
             script_id: None,
             old_type_hash: Some([0; 16]),
             tree: None,
+            node_info_handler: None,
             fallback_tree: None,
             class_name: None,
             namespace: None,
@@ -1527,6 +1612,396 @@ mod tests {
         object.type_index = 0;
         file.objects.push(object);
         file.save().unwrap()
+    }
+
+    // These fixtures write the upstream wire layout directly, without calling
+    // the TypeTree/SerializedFile serializers being exercised.
+    fn raw_tree_record(
+        order: ByteOrder,
+        hash: u8,
+        blob_version: u32,
+        nodes: &[(u8, u8, u64)],
+        refs: &[[u8; 16]],
+    ) -> Vec<u8> {
+        let strings = b"Root\0Base\0int\0value\0";
+        let mut record = Writer::new(order);
+        record.write_bytes(b"mhtt").unwrap();
+        record.write_u32(blob_version).unwrap();
+        record.write_i32(nodes.len() as i32).unwrap();
+        record.write_i32(strings.len() as i32).unwrap();
+        for (index, &(level, flags, reference)) in nodes.iter().enumerate() {
+            record.write_i16(1).unwrap();
+            record.write_u8(level).unwrap();
+            record.write_u8(flags).unwrap();
+            record.write_u32(if index == 0 { 0 } else { 10 }).unwrap();
+            record.write_u32(if index == 0 { 5 } else { 14 }).unwrap();
+            record.write_i32(if index == 0 { -1 } else { 4 }).unwrap();
+            record.write_i32(index as i32).unwrap();
+            record.write_i32(0).unwrap();
+            if blob_version >= 19 {
+                record.write_u64(reference).unwrap();
+            }
+        }
+        record.write_bytes(strings).unwrap();
+        record.write_u32(refs.len() as u32).unwrap();
+        for hash in refs {
+            record.write_bytes(hash).unwrap();
+        }
+        let mut handler = Writer::new(order);
+        handler.write_bytes(&[hash; 16]).unwrap();
+        handler.write_u32(record.len() as u32).unwrap();
+        handler.write_bytes(record.as_slice()).unwrap();
+        handler.into_inner()
+    }
+
+    fn raw_empty_tree_record(order: ByteOrder, hash: u8) -> Vec<u8> {
+        let mut handler = Writer::new(order);
+        handler.write_bytes(&[hash; 16]).unwrap();
+        handler.write_u32(0).unwrap();
+        handler.into_inner()
+    }
+
+    fn raw_modern_file(
+        version: u32,
+        order: ByteOrder,
+        tree_record: &[u8],
+        reference_record: Option<&[u8]>,
+        shared_records: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut metadata = Writer::new(order);
+        metadata.write_cstring("6000.5.0a1").unwrap();
+        metadata.write_i32(13).unwrap();
+        metadata.write_bool(true).unwrap();
+        metadata.write_i32(1).unwrap();
+        metadata.write_i32(49).unwrap();
+        metadata.write_bool(false).unwrap();
+        metadata.write_i16(-1).unwrap();
+        metadata.write_bytes(&[0; 16]).unwrap();
+        metadata.write_bytes(tree_record).unwrap();
+        metadata.write_i32(0).unwrap(); // type dependencies
+        metadata.write_i32(1).unwrap(); // object count
+        metadata.align(4).unwrap();
+        metadata.write_i64(42).unwrap();
+        metadata.write_i64(0).unwrap();
+        metadata.write_u32(4).unwrap();
+        metadata.write_i32(0).unwrap();
+        metadata.write_i32(0).unwrap(); // scripts
+        metadata.write_i32(0).unwrap(); // externals
+        metadata
+            .write_i32(i32::from(reference_record.is_some()))
+            .unwrap();
+        if let Some(reference_record) = reference_record {
+            metadata.write_i32(49).unwrap();
+            metadata.write_bool(false).unwrap();
+            metadata.write_i16(-1).unwrap();
+            metadata.write_bytes(&[0; 16]).unwrap();
+            metadata.write_bytes(reference_record).unwrap();
+            metadata.write_cstring("Thing").unwrap();
+            metadata.write_cstring("Example").unwrap();
+            metadata.write_cstring("Assembly").unwrap();
+        }
+        if version >= 26 {
+            metadata.write_i32(shared_records.len() as i32).unwrap();
+            for record in shared_records {
+                metadata.write_bytes(record).unwrap();
+            }
+        }
+        metadata.write_cstring("record-boundary").unwrap();
+        let data_offset = align_up(48 + metadata.len(), 16, "test").unwrap();
+        let mut file = Writer::new(ByteOrder::Big);
+        file.write_u32(0).unwrap();
+        file.write_u32(0).unwrap();
+        file.write_u32(version).unwrap();
+        file.write_u32(0).unwrap();
+        file.write_bool(order == ByteOrder::Big).unwrap();
+        file.write_bytes(&[0; 3]).unwrap();
+        file.write_u32(metadata.len() as u32).unwrap();
+        file.write_i64((data_offset + 4) as i64).unwrap();
+        file.write_i64(data_offset as i64).unwrap();
+        file.write_i64(0).unwrap();
+        file.write_bytes(metadata.as_slice()).unwrap();
+        pad_writer_to(&mut file, data_offset).unwrap();
+        file.order = order;
+        file.write_i32(7).unwrap();
+        file.into_inner()
+    }
+
+    #[test]
+    fn format_23_versioned_records_parse_and_edit_in_both_byte_orders() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            // The inner blob uses version 18's 24-byte nodes, independently of
+            // the outer file version 23's versioned record layout.
+            let record = raw_tree_record(order, 10, 18, &[(0, 0, 0), (1, 0, 0)], &[]);
+            let empty = raw_empty_tree_record(order, 11);
+            let mut file =
+                SerializedFile::from_bytes(raw_modern_file(23, order, &record, Some(&empty), &[]))
+                    .unwrap();
+            assert_eq!(
+                file.types[0]
+                    .node_info_handler
+                    .as_ref()
+                    .unwrap()
+                    .info
+                    .as_ref()
+                    .unwrap()
+                    .version,
+                18
+            );
+            assert!(file.ref_types[0].tree.is_none());
+            assert!(
+                file.ref_types[0]
+                    .node_info_handler
+                    .as_ref()
+                    .unwrap()
+                    .info
+                    .is_none()
+            );
+            assert_eq!(file.ref_types[0].class_name.as_ref().unwrap(), "Thing");
+            assert_eq!(file.user_information.as_ref().unwrap(), "record-boundary");
+            assert_eq!(
+                file.read_object_value(42).unwrap().get("value"),
+                Some(&Value::Int(7))
+            );
+            file.types[0].tree.as_mut().unwrap().nodes[0].children[0].set_name("answer");
+            let reparsed = SerializedFile::from_bytes(file.save().unwrap()).unwrap();
+            assert_eq!(
+                reparsed.read_object_value(42).unwrap().get("answer"),
+                Some(&Value::Int(7))
+            );
+            assert_eq!(
+                reparsed.types[0].node_info_handler.as_ref().unwrap().hash,
+                [10; 16]
+            );
+            assert!(
+                reparsed.ref_types[0]
+                    .node_info_handler
+                    .as_ref()
+                    .unwrap()
+                    .info
+                    .is_none()
+            );
+            file.ref_types[0].tree = Some(TypeTree::default());
+            assert!(file.save().unwrap_err().to_string().contains("disagree"));
+        }
+    }
+
+    #[test]
+    fn format_26_nested_shared_trees_resolve_and_round_trip_in_both_byte_orders() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let record = raw_tree_record(order, 10, 19, &[(0, 32, 0)], &[[1; 16]]);
+            let shared = vec![
+                raw_tree_record(order, 1, 19, &[(0, 32, 0)], &[[2; 16]]),
+                raw_tree_record(order, 2, 19, &[(0, 0, 0), (1, 0, 0)], &[]),
+            ];
+            let mut file = SerializedFile::from_bytes(raw_modern_file(
+                26,
+                order,
+                &record,
+                Some(&record),
+                &shared,
+            ))
+            .unwrap();
+            assert_eq!(
+                file.read_object_value(42).unwrap().get("value"),
+                Some(&Value::Int(7))
+            );
+            assert_eq!(
+                file.ref_types[0].tree.as_ref().unwrap().nodes[0]
+                    .children
+                    .len(),
+                1
+            );
+            let saved = file.save().unwrap();
+            let reparsed = SerializedFile::from_bytes(saved.clone()).unwrap();
+            assert_eq!(reparsed.save().unwrap(), saved);
+            assert_eq!(
+                reparsed.types[0].tree.as_ref().unwrap().nodes[0]
+                    .children
+                    .len(),
+                1
+            );
+            // Resolved children must not be duplicated into a shared reference's
+            // wire blob. The original node-info tree still contains only the root.
+            assert!(
+                reparsed.types[0]
+                    .node_info_handler
+                    .as_ref()
+                    .unwrap()
+                    .info
+                    .as_ref()
+                    .unwrap()
+                    .tree
+                    .nodes[0]
+                    .children
+                    .is_empty()
+            );
+            file.shared_subtrees[1].info.as_mut().unwrap().tree.nodes[0].children[0]
+                .set_name("shared_answer");
+            let edited = SerializedFile::from_bytes(file.save().unwrap()).unwrap();
+            assert_eq!(
+                edited.read_object_value(42).unwrap().get("shared_answer"),
+                Some(&Value::Int(7))
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_shared_tree_references_and_expansion_limits_are_rejected() {
+        let order = ByteOrder::Little;
+        let root = raw_tree_record(order, 10, 19, &[(0, 32, 0)], &[[1; 16]]);
+        let cycle = vec![
+            raw_tree_record(order, 1, 19, &[(0, 32, 0)], &[[2; 16]]),
+            raw_tree_record(order, 2, 19, &[(0, 32, 0)], &[[1; 16]]),
+        ];
+        let cases = [
+            (root.clone(), Vec::new(), "hash is missing"),
+            (
+                raw_tree_record(order, 10, 19, &[(0, 32, 1)], &[[1; 16]]),
+                Vec::new(),
+                "index 1 is out of range",
+            ),
+            (
+                raw_tree_record(order, 10, 18, &[(0, 32, 0)], &[[1; 16]]),
+                Vec::new(),
+                "no reference index",
+            ),
+            (root.clone(), cycle, "cyclic"),
+        ];
+        for (record, shared, expected) in cases {
+            let error =
+                SerializedFile::from_bytes(raw_modern_file(26, order, &record, None, &shared))
+                    .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let shared = vec![raw_tree_record(order, 1, 19, &[(0, 0, 0), (1, 0, 0)], &[])];
+        let duplicate = vec![shared[0].clone(), shared[0].clone()];
+        assert!(
+            SerializedFile::from_bytes(raw_modern_file(26, order, &root, None, &duplicate))
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+        let branching = raw_tree_record(
+            order,
+            10,
+            19,
+            &[(0, 0, 0), (1, 32, 0), (1, 32, 0)],
+            &[[1; 16]],
+        );
+        let limits = Limits {
+            max_type_tree_nodes: 4,
+            ..Limits::default()
+        };
+        let bytes = raw_modern_file(26, order, &branching, None, &shared);
+        assert!(matches!(
+            SerializedFile::from_bytes_with_limits(bytes, limits),
+            Err(Error::LimitExceeded { .. })
+        ));
+        let depth_limited = Limits {
+            max_type_tree_depth: 1,
+            ..Limits::default()
+        };
+        let bytes = raw_modern_file(26, order, &branching, None, &shared);
+        assert!(matches!(
+            SerializedFile::from_bytes_with_limits(bytes, depth_limited),
+            Err(Error::LimitExceeded { .. })
+        ));
+        let bytes = raw_modern_file(26, order, &root, None, &shared);
+        let shallow = SerializedFile::from_bytes_with_limits(bytes, depth_limited).unwrap();
+        assert_eq!(
+            shallow.types[0].tree.as_ref().unwrap().nodes[0].children[0].level,
+            1
+        );
+        let empty = vec![raw_empty_tree_record(order, 1)];
+        let limits = Limits {
+            max_type_tree_depth: 0,
+            ..Limits::default()
+        };
+        let file = SerializedFile::from_bytes_with_limits(
+            raw_modern_file(26, order, &root, None, &empty),
+            limits,
+        )
+        .unwrap();
+        assert!(
+            file.types[0].tree.as_ref().unwrap().nodes[0]
+                .children
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn shared_tree_alias_chains_have_an_independent_recursion_bound() {
+        let order = ByteOrder::Little;
+        let record = raw_tree_record(order, 10, 19, &[(0, 32, 0)], &[1u128.to_le_bytes()]);
+        let shared: Vec<_> = (1u128..=514)
+            .map(|index| {
+                let mut record =
+                    raw_tree_record(order, 0, 19, &[(0, 32, 0)], &[(index + 1).to_le_bytes()]);
+                record[..16].copy_from_slice(&index.to_le_bytes());
+                record
+            })
+            .collect();
+        let limits = Limits {
+            max_type_tree_depth: 0,
+            ..Limits::default()
+        };
+        let error = SerializedFile::from_bytes_with_limits(
+            raw_modern_file(26, order, &record, None, &shared),
+            limits,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::LimitExceeded { .. }));
+        assert!(error.to_string().contains("recursion"));
+    }
+
+    #[test]
+    fn type_tree_record_sizes_and_hash_counts_are_bounded() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let record = raw_tree_record(order, 10, 19, &[(0, 0, 0), (1, 0, 0)], &[]);
+            let actual_size = u32::try_from(record.len() - 20).unwrap();
+            for bad_size in [1, 7, actual_size - 4, actual_size + 4] {
+                let mut damaged = record.clone();
+                let bytes = match order {
+                    ByteOrder::Little => bad_size.to_le_bytes(),
+                    ByteOrder::Big => bad_size.to_be_bytes(),
+                };
+                damaged[16..20].copy_from_slice(&bytes);
+                // Extra bytes mimic a following valid record. A short length may
+                // never borrow its data to complete this record's reference count.
+                damaged.extend_from_slice(&[0; 24]);
+                let mut reader = Reader::new(&damaged, order);
+                assert!(TypeTreeNodeInfoHandler::read(&mut reader, &Limits::default()).is_err());
+                assert_eq!(reader.pos(), u64::from(bad_size) + 20);
+            }
+            let refs = raw_tree_record(order, 10, 19, &[(0, 0, 0)], &[[1; 16], [2; 16]]);
+            let limits = Limits {
+                max_collection_len: 1,
+                ..Limits::default()
+            };
+            assert!(matches!(
+                TypeTreeNodeInfoHandler::read(&mut Reader::new(&refs, order), &limits),
+                Err(Error::LimitExceeded { .. })
+            ));
+            let limits = Limits {
+                max_input_size: 8,
+                ..Limits::default()
+            };
+            assert!(matches!(
+                TypeTreeNodeInfoHandler::read(&mut Reader::new(&record, order), &limits),
+                Err(Error::LimitExceeded { .. })
+            ));
+            let mut damaged = record.clone();
+            damaged[20] ^= 1;
+            assert!(
+                TypeTreeNodeInfoHandler::read(
+                    &mut Reader::new(&damaged, order),
+                    &Limits::default()
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("magic")
+            );
+        }
     }
 
     #[test]
