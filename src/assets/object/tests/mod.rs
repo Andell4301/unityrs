@@ -40,6 +40,19 @@ fn texture_byte_values_are_borrowed_while_numeric_arrays_are_converted() {
 }
 
 #[test]
+fn empty_texture_stream_path_skips_resource_resolution() {
+    let mut texture = rgba32_two_mip_texture(Vec::new());
+    texture.stream_offset = u64::MAX;
+    texture.stream_size = 20;
+    let mut resources = ResourceStore::default();
+    resources.insert(".resS", vec![255; 20]).unwrap();
+
+    texture.resolve_stream(&resources).unwrap();
+    assert!(!texture.is_streamed());
+    assert!(texture.image_data.is_empty());
+}
+
+#[test]
 fn decodes_each_sequential_rgba32_mip_level() {
     let mut bytes = vec![
         255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,

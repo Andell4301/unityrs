@@ -157,6 +157,9 @@ impl ResourceStore {
     pub fn resolve(&self, path: &[u8], offset: u64, size: u64) -> Result<ResourceSlice<'_>> {
         let path = strip_archive_path(path);
         let base = basename(path);
+        if base.is_empty() {
+            return Err(Error::stream("resource path has no filename"));
+        }
         let stem = strip_extension(base);
         let suffixes = [b".resource".as_slice(), b".assets.resS", b".resS"];
         let longest_suffix = suffixes
@@ -320,6 +323,27 @@ mod tests {
         store.insert("Folder/Foo.resS", vec![1, 2, 3]).unwrap();
         assert!(store.find(b"foo.ress").is_some());
         assert!(store.find(b"oo.ress").is_none());
+    }
+
+    #[test]
+    fn empty_resource_paths_do_not_resolve_suffix_only_files() {
+        let mut store = ResourceStore::default();
+        for name in ["", ".resource", ".assets.resS", ".resS"] {
+            store.insert(name, vec![1, 2, 3]).unwrap();
+        }
+        for path in [
+            b"".as_slice(),
+            b"/",
+            b"\\",
+            b"archive:/",
+            b"archive:/folder/",
+            b"folder\\",
+        ] {
+            assert!(matches!(
+                store.resolve(path, 0, 1),
+                Err(Error::Stream(message)) if message == "resource path has no filename"
+            ));
+        }
     }
 
     #[test]

@@ -193,6 +193,8 @@ fn main() -> Result<()> {
 
 Containers nest, and so does the reader: a bundle inside a WebData archive inside a ZIP loads as one `Environment`.
 
+Split groups can start at `.split0` or `.split1` on disk, inside ZIPs/APKs, or through `AssetFileSystem`. Saving a ZIP writes each joined file without its `.splitN` suffix.
+
 | Asset | Export |
 | --- | --- |
 | `Texture2D`, `Sprite` | PNG — atlas crop, packing rotation, tight-mesh masking, alpha merge, final flip |
@@ -245,12 +247,6 @@ src/
 Each component's `mod.rs` exposes its API; private child modules hold focused implementations such as parsing, writing, vertex decoding, shared TypeTrees or source discovery. Unit tests live beside their component, with larger suites divided by behavior under `tests/`.
 
 Existing imports such as `unityrs::bundle::UnityBundle` and `unityrs::texture::parse_image_data` remain supported. The grouped paths, `unityrs::formats::bundle::UnityBundle` and `unityrs::assets::texture::parse_image_data`, refer to the same items. Add implementation code to the relevant subsystem and keep helper visibility within that component; separate parsing, writing and decoding when they evolve independently.
-
-## Upstream tracking
-
-UnityPy changes since the initial port were reviewed through [`417d595`](https://github.com/K0lb3/UnityPy/commit/417d59522a998fdee9a9c2b29fe35f3063222457) (October 5, 2026). The review starts at [`79dfc74`](https://github.com/K0lb3/UnityPy/commit/79dfc74), the last upstream commit before this repository's initial commit; its TPK checksum matches the embedded database.
-
-The applicable updates add the newer SerializedFile and UnityFS layouts, the `lz4hc` preset, correct ASTC HDR endpoint decoding, and handling for meshes without indices. ZIP entries were already decompressed before parsing, and compression already handled exact chunk boundaries. The October TPK rebuild changes its creation timestamp and compressed representation; its schema data matches the embedded database.
 
 ## Building
 

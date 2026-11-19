@@ -85,18 +85,38 @@ pub(super) fn read_logical_split(
     if maximum_parts == 0 {
         return Err(Error::limit("asset source split-file part count", 1, 0));
     }
-    let mut data = Vec::new();
-    for index in 0..maximum_parts {
+    let first_path = logical_split_part_path(base, 0, limits)?;
+    let (first_index, first) =
+        match read_asset_source_bounded(filesystem, &first_path, limits.max_input_size)? {
+            Some(data) => (0usize, data),
+            None => {
+                let first_path = logical_split_part_path(base, 1, limits)?;
+                let Some(data) =
+                    read_asset_source_bounded(filesystem, &first_path, limits.max_input_size)?
+                else {
+                    return Ok(None);
+                };
+                (1usize, data)
+            }
+        };
+    let mut data = first;
+    for offset in 1..maximum_parts {
+        let index = first_index
+            .checked_add(offset)
+            .ok_or(Error::Overflow("asset source split-file index"))?;
         let path = logical_split_part_path(base, index, limits)?;
         let remaining = limits.max_input_size.saturating_sub(data.len());
         let Some(bytes) = read_asset_source_bounded(filesystem, &path, remaining)? else {
-            return if index == 0 { Ok(None) } else { Ok(Some(data)) };
+            return Ok(Some(data));
         };
         reserve_vec(&mut data, bytes.len(), "asset source split-file data")?;
         data.extend_from_slice(&bytes);
     }
 
-    let next = logical_split_part_path(base, maximum_parts, limits)?;
+    let next_index = first_index
+        .checked_add(maximum_parts)
+        .ok_or(Error::Overflow("asset source split-file index"))?;
+    let next = logical_split_part_path(base, next_index, limits)?;
     match read_asset_source_bounded(filesystem, &next, 0) {
         Ok(None) => Ok(Some(data)),
         Ok(Some(_)) | Err(Error::LimitExceeded { .. }) => Err(Error::limit(

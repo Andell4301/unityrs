@@ -349,7 +349,7 @@ impl DependencyCandidate {
                     ));
                 }
                 let mut data = Vec::new();
-                let mut expected_index = 0usize;
+                let mut expected_index = usize::from(parts[0].index == 1);
                 for part in parts {
                     if part.index != expected_index {
                         return Err(Error::parse(format!(
@@ -419,7 +419,11 @@ impl DependencySplitReader {
         let mut output = Vec::new();
         reserve_vec(&mut output, parts.len(), "dependency split reader parts")?;
         let mut length = 0u64;
-        for (expected_index, part) in parts.iter().enumerate() {
+        let first_index = usize::from(parts[0].index == 1);
+        for (offset, part) in parts.iter().enumerate() {
+            let expected_index = first_index
+                .checked_add(offset)
+                .ok_or(Error::Overflow("dependency split-file index"))?;
             if part.index != expected_index {
                 return Err(Error::parse(format!(
                     "split dependency is missing .split{expected_index}"

@@ -39,6 +39,53 @@ fn joins_split_files_from_any_part_name() {
 }
 
 #[test]
+fn loads_one_based_host_split_groups_by_base_part_and_directory() {
+    let directory = TestDirectory::new("one-based-split");
+    let bytes = bundle_bytes(vec![BundleEntry::new(
+        "payload.resource",
+        0,
+        b"split payload".to_vec(),
+    )]);
+    let base = directory.path().join("archive.bundle");
+    let midpoint = bytes.len() / 2;
+    std::fs::write(split_part_path(&base, 1), &bytes[..midpoint]).unwrap();
+    std::fs::write(split_part_path(&base, 2), &bytes[midpoint..]).unwrap();
+
+    for path in [
+        base.clone(),
+        split_part_path(&base, 2),
+        directory.path().to_owned(),
+    ] {
+        let environment = Environment::load(path).unwrap();
+        assert_eq!(environment.entries.len(), 1);
+        assert_eq!(environment.entries[0].name, "archive.bundle");
+        assert_eq!(
+            environment
+                .find_resource("payload.resource")
+                .unwrap()
+                .data(),
+            b"split payload"
+        );
+    }
+    let limits = Limits {
+        max_archive_entries: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        Environment::load_with_limits(&base, limits),
+        Err(Error::LimitExceeded {
+            kind: "split-file part count",
+            ..
+        })
+    ));
+    let limits = Limits {
+        max_archive_entries: 2,
+        ..Limits::default()
+    };
+    assert!(Environment::load_with_limits(&base, limits).is_ok());
+}
+
+#[test]
 fn dependency_loading_joins_split_parts_from_any_requested_suffix() {
     let directory = TestDirectory::new("split");
     let parts_directory = directory.path().join("Parts");
@@ -62,6 +109,24 @@ fn dependency_loading_joins_split_parts_from_any_requested_suffix() {
         report.loaded[0].relative_path,
         PathBuf::from("Parts/child.assets")
     );
+    assert!(environment.find_serialized("child.assets").is_some());
+}
+
+#[test]
+fn dependency_loading_joins_one_based_split_parts() {
+    let directory = TestDirectory::new("one-based-dependency");
+    let child = minimal_v22();
+    let midpoint = child.len() / 2;
+    let base = directory.path().join("child.assets");
+    std::fs::write(split_part_path(&base, 1), &child[..midpoint]).unwrap();
+    std::fs::write(split_part_path(&base, 2), &child[midpoint..]).unwrap();
+    let root = minimal_v22_with_externals(&["CHILD.assets"]);
+    let mut environment = Environment::from_named_bytes("root.assets", root).unwrap();
+    let report = environment
+        .load_dependencies_from(directory.path())
+        .unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.loaded.len(), 1);
     assert!(environment.find_serialized("child.assets").is_some());
 }
 

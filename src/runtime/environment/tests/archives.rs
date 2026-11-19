@@ -213,6 +213,128 @@ fn loads_zip_members_recursively() {
 }
 
 #[test]
+fn joins_zip_split_members_in_numeric_order_with_either_start_index() {
+    let serialized = scalar_object(7);
+    let midpoint = serialized.len() / 2;
+    for first in [0, 1] {
+        let archive = zip_bytes(&[
+            (
+                &format!("assets/CAB-main.split{}", first + 1),
+                &serialized[midpoint..],
+            ),
+            ("other.resource", b"other"),
+            (
+                &format!("assets/CAB-main.split{first}"),
+                &serialized[..midpoint],
+            ),
+        ]);
+        let mut environment = Environment::from_named_bytes("application.apk", archive).unwrap();
+        assert_eq!(environment.assets().count(), 1);
+        let EnvironmentFile::Zip { entries } = &mut environment.entries[0].file else {
+            panic!("expected ZIP");
+        };
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "assets/CAB-main");
+        let file = entries[0].file.as_serialized_mut().unwrap();
+        let mut value = file.read_object_value(7).unwrap();
+        value.set("m_Value", Value::Int(42));
+        file.write_object_value(7, &value).unwrap();
+        let saved = environment.save().unwrap();
+        let reparsed = Environment::from_named_bytes("application.apk", saved).unwrap();
+        assert_eq!(
+            reparsed
+                .find_serialized("CAB-main")
+                .unwrap()
+                .read_object_value(7)
+                .unwrap()
+                .get("m_Value")
+                .unwrap()
+                .as_i64(),
+            Some(42)
+        );
+        assert_eq!(
+            reparsed.find_resource("other.resource").unwrap().data(),
+            b"other"
+        );
+    }
+}
+
+#[test]
+fn rejects_zip_split_gaps_and_combined_payloads_above_limits() {
+    for first in [0, 1, 2] {
+        let archive = zip_bytes(&[
+            (&format!("payload.resource.split{first}"), b"first"),
+            (&format!("payload.resource.split{}", first + 2), b"later"),
+        ]);
+        assert!(
+            matches!(Environment::from_named_bytes("gap.zip", archive), Err(Error::Parse(message)) if message.contains("missing .split"))
+        );
+    }
+    let part = vec![1; 2048];
+    let archive = zip_bytes(&[
+        ("payload.resource.split1", &part),
+        ("payload.resource.split2", &part),
+    ]);
+    assert!(archive.len() < 3000);
+    let limits = Limits {
+        max_input_size: 3000,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        Environment::from_named_bytes_with_limits("large.zip", archive.clone(), limits),
+        Err(Error::LimitExceeded {
+            kind: "ZIP member size",
+            ..
+        })
+    ));
+    let limits = Limits {
+        max_decompressed_size: archive.len() + part.len() * 2 - 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        Environment::from_named_bytes_with_limits("large.zip", archive, limits),
+        Err(Error::LimitExceeded {
+            kind: "environment expanded byte count",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn joins_zip_splits_through_part_999_under_the_logical_child_limit() {
+    let parts: Vec<_> = (0..1000)
+        .rev()
+        .map(|index| {
+            (
+                format!("payload.resource.split{index}"),
+                vec![(index % 256) as u8],
+            )
+        })
+        .collect();
+    let entries: Vec<_> = parts
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let archive = zip_bytes(&entries);
+    let limits = Limits {
+        max_collection_len: 2,
+        ..Limits::default()
+    };
+    let environment =
+        Environment::from_named_bytes_with_limits("parts.zip", archive, limits).unwrap();
+    assert_eq!(environment.files().count(), 2);
+    assert_eq!(
+        environment
+            .find_resource("payload.resource")
+            .unwrap()
+            .data(),
+        (0..1000)
+            .map(|index| (index % 256) as u8)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn rejects_unsafe_zip_paths() {
     for name in [
         "../outside",

@@ -313,8 +313,7 @@ impl Environment {
             return self.add_bytes(name, data);
         }
 
-        let split_zero = split_part_path(path, 0);
-        if split_zero.is_file() {
+        if split_part_path(path, 0).is_file() || split_part_path(path, 1).is_file() {
             return self.load_split_base(path, display_file_name(path)?);
         }
 
@@ -380,19 +379,20 @@ impl Environment {
             return Err(Error::limit("split-file part count", 1, 0));
         }
 
-        let first = split_part_path(base, 0);
+        let first_index = usize::from(!split_part_path(base, 0).is_file());
+        let first = split_part_path(base, first_index);
         if !first.is_file() {
             return Err(Error::InvalidPath(first));
         }
 
         let mut data = Vec::new();
-        for index in 0..maximum_parts {
+        for offset in 0..maximum_parts {
+            let index = first_index
+                .checked_add(offset)
+                .ok_or(Error::Overflow("split-file index"))?;
             let part = split_part_path(base, index);
             if !part.is_file() {
-                if index == 0 {
-                    return Err(Error::InvalidPath(part));
-                }
-                break;
+                return self.add_bytes(name, data);
             }
             let remaining = self.limits.max_input_size.saturating_sub(data.len());
             let bytes = read_file_bounded(&part, remaining)?;
@@ -400,7 +400,10 @@ impl Environment {
             data.extend_from_slice(&bytes);
         }
 
-        let next = split_part_path(base, maximum_parts);
+        let next_index = first_index
+            .checked_add(maximum_parts)
+            .ok_or(Error::Overflow("split-file index"))?;
+        let next = split_part_path(base, next_index);
         if next.is_file() {
             return Err(Error::limit(
                 "split-file part count",

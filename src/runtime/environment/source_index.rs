@@ -207,7 +207,7 @@ impl LogicalDependencyCandidate {
                     ));
                 }
                 let mut data = Vec::new();
-                let mut expected_index = 0usize;
+                let mut expected_index = usize::from(parts[0].index == 1);
                 for part in parts {
                     if part.index != expected_index {
                         return Err(Error::parse(format!(

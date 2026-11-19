@@ -13,6 +13,36 @@ fn decodes_raw_channel_layouts() {
 }
 
 #[test]
+fn decodes_unsigned_16_bit_channels_as_little_endian() {
+    let r16 = decode_raw_test(
+        &[0x00, 0x00, 0x00, 0x80, 0xff, 0xff],
+        3,
+        1,
+        TextureFormat::R16,
+    );
+    assert_eq!(
+        r16.as_raw(),
+        &[0, 0, 0, 255, 128, 0, 0, 255, 255, 0, 0, 255]
+    );
+
+    let rgb48 = decode_raw_test(
+        &[0x00, 0xff, 0x00, 0x80, 0x00, 0x40],
+        1,
+        1,
+        TextureFormat::RGB48,
+    );
+    assert_eq!(rgb48.get_pixel(0, 0).0, [254, 128, 64, 255]);
+
+    let rgba64 = decode_raw_test(
+        &[0x00, 0xff, 0x00, 0x80, 0x00, 0x40, 0x00, 0x20],
+        1,
+        1,
+        TextureFormat::RGBA64,
+    );
+    assert_eq!(rgba64.get_pixel(0, 0).0, [254, 128, 64, 32]);
+}
+
+#[test]
 fn specialized_raw_decoders_match_reference_for_every_format() {
     const WIDTH: u32 = 257;
     for (format_index, texture_format) in raw_formats().into_iter().enumerate() {

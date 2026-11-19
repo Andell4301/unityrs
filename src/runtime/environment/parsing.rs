@@ -4,10 +4,10 @@ use std::io::Read;
 
 use super::{
     Arc, AssetBundleKey, CompressionCodecRegistry, Cursor, EnvironmentEntry, EnvironmentFile,
-    Error, FileKind, Limits, MAX_CONTAINER_DEPTH, PathBuf, Range, ResourceFile, Result,
+    Error, FileKind, HashMap, Limits, MAX_CONTAINER_DEPTH, PathBuf, Range, ResourceFile, Result,
     SerializedFile, UnityBundle, WebFile, ZipArchive, clone_bytes, detect_file_kind,
-    has_resource_suffix, has_web_signature, reserve_vec, safe_archive_name,
-    zip_declared_entry_count,
+    has_resource_suffix, has_web_signature, logical_split_base_and_index, reserve_vec,
+    safe_archive_name, zip_declared_entry_count,
 };
 
 pub(super) struct LoadBudget<'a> {
@@ -417,74 +417,121 @@ pub(super) fn parse_zip(
             budget.limits.max_archive_entries,
         ));
     }
-    budget.ensure_child_slots(archive.len(), "environment ZIP child count")?;
-
-    let mut entries = Vec::new();
-    reserve_vec(
-        &mut entries,
-        archive.len().min(budget.limits.max_collection_len),
-        "environment ZIP children",
-    )?;
+    let mut members = Vec::<(String, Vec<(usize, usize)>)>::new();
+    let mut split_groups = HashMap::<String, usize>::new();
     for index in 0..archive.len() {
-        let (name, payload) = {
-            let mut file = archive.by_index(index)?;
-            if file.name().len() > budget.limits.max_string_size {
-                return Err(Error::limit(
-                    "ZIP member name length",
-                    file.name().len(),
-                    budget.limits.max_string_size,
-                ));
-            }
-            let name = safe_archive_name(file.name())?;
-            if file.is_symlink() {
+        let file = archive.by_index(index)?;
+        if file.name().len() > budget.limits.max_string_size {
+            return Err(Error::limit(
+                "ZIP member name length",
+                file.name().len(),
+                budget.limits.max_string_size,
+            ));
+        }
+        let name = safe_archive_name(file.name())?;
+        if file.is_symlink() {
+            return Err(Error::InvalidPath(PathBuf::from(file.name())));
+        }
+        if let Some(mode) = file.unix_mode() {
+            let file_type = mode & 0o170000;
+            if file_type != 0 && file_type != 0o040000 && file_type != 0o100000 {
                 return Err(Error::InvalidPath(PathBuf::from(file.name())));
             }
-            if let Some(mode) = file.unix_mode() {
-                let file_type = mode & 0o170000;
-                if file_type != 0 && file_type != 0o040000 && file_type != 0o100000 {
-                    return Err(Error::InvalidPath(PathBuf::from(file.name())));
-                }
-            }
-            if file.is_dir() {
-                continue;
-            }
+        }
+        if file.is_dir() {
+            continue;
+        }
 
+        if let Some((base, part_index)) = logical_split_base_and_index(&name) {
+            let member_index = if let Some(member_index) = split_groups.get(&base) {
+                *member_index
+            } else {
+                budget.ensure_child_slots(
+                    members.len().saturating_add(1),
+                    "environment ZIP child count",
+                )?;
+                reserve_vec(&mut members, 1, "environment ZIP members")?;
+                split_groups.try_reserve(1).map_err(|_| Error::Allocation {
+                    kind: "environment ZIP split groups",
+                    requested: split_groups.len().saturating_add(1),
+                })?;
+                let member_index = members.len();
+                split_groups.insert(base.clone(), member_index);
+                members.push((base, Vec::new()));
+                member_index
+            };
+            let (_, parts) = &mut members[member_index];
+            reserve_vec(parts, 1, "environment ZIP split parts")?;
+            parts.push((part_index, index));
+        } else {
+            budget.ensure_child_slots(
+                members.len().saturating_add(1),
+                "environment ZIP child count",
+            )?;
+            reserve_vec(&mut members, 1, "environment ZIP members")?;
+            let mut parts = Vec::new();
+            reserve_vec(&mut parts, 1, "environment ZIP member parts")?;
+            parts.push((0, index));
+            members.push((name, parts));
+        }
+    }
+    budget.ensure_child_slots(members.len(), "environment ZIP child count")?;
+    let mut entries = Vec::new();
+    reserve_vec(&mut entries, members.len(), "environment ZIP children")?;
+    for (name, mut parts) in members {
+        parts.sort_unstable();
+        let first_index = usize::from(parts[0].0 == 1);
+        let mut payload = Vec::new();
+        for (offset, (part_index, archive_index)) in parts.into_iter().enumerate() {
+            let expected_index = first_index
+                .checked_add(offset)
+                .ok_or(Error::Overflow("ZIP split-file index"))?;
+            if part_index != expected_index {
+                return Err(Error::parse(format!(
+                    "ZIP split file {name:?} is missing .split{expected_index}"
+                )));
+            }
+            let mut file = archive.by_index(archive_index)?;
             let declared =
                 usize::try_from(file.size()).map_err(|_| Error::Overflow("ZIP member size"))?;
-            if declared > budget.limits.max_input_size {
+            let joined_size = payload
+                .len()
+                .checked_add(declared)
+                .ok_or(Error::Overflow("ZIP member size"))?;
+            if joined_size > budget.limits.max_input_size {
                 return Err(Error::limit(
                     "ZIP member size",
-                    declared,
+                    joined_size,
                     budget.limits.max_input_size,
                 ));
             }
             let remaining = budget.remaining_bytes();
-            if declared > remaining {
+            if joined_size > remaining {
                 return Err(Error::limit(
                     "environment expanded byte count",
-                    declared,
+                    joined_size,
                     remaining,
                 ));
             }
-            budget.ensure_can_charge(declared, depth.saturating_add(1))?;
+            budget.ensure_can_charge(joined_size, depth.saturating_add(1))?;
 
-            let mut payload = Vec::new();
             reserve_vec(&mut payload, declared, "ZIP member data")?;
             let read_limit = u64::try_from(declared)
                 .unwrap_or(u64::MAX)
                 .saturating_add(1);
+            let start = payload.len();
             (&mut file).take(read_limit).read_to_end(&mut payload)?;
-            if payload.len() > declared {
-                return Err(Error::limit("ZIP member size", payload.len(), declared));
+            let produced = payload.len().saturating_sub(start);
+            if produced > declared {
+                return Err(Error::limit("ZIP member size", produced, declared));
             }
-            if payload.len() != declared {
+            if produced != declared {
                 return Err(Error::parse(format!(
                     "ZIP member {name:?} produced {} bytes; its directory declares {declared}",
-                    payload.len()
+                    produced
                 )));
             }
-            (name, payload)
-        };
+        }
         entries.push(parse_entry(name, payload, depth.saturating_add(1), budget)?);
     }
     Ok(EnvironmentFile::Zip { entries })

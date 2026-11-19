@@ -156,6 +156,49 @@ fn retained_memory_source_opens_primary_split_group_from_any_part() {
 }
 
 #[test]
+fn retained_memory_source_loads_one_based_primary_and_dependency_splits() {
+    let root = minimal_v22_with_externals(&["child.assets"]);
+    let child = minimal_v22();
+    let root_midpoint = root.len() / 2;
+    let child_midpoint = child.len() / 2;
+    let filesystem = Arc::new(
+        MemoryFileSystem::new([
+            ("game/root.assets.split1", root[..root_midpoint].to_vec()),
+            ("game/root.assets.split2", root[root_midpoint..].to_vec()),
+            ("game/child.assets.split1", child[..child_midpoint].to_vec()),
+            ("game/child.assets.split2", child[child_midpoint..].to_vec()),
+        ])
+        .unwrap(),
+    );
+    for path in ["game/root.assets", "game/root.assets.split2"] {
+        let mut environment = Environment::from_filesystem(filesystem.clone(), path).unwrap();
+        assert_eq!(environment.source_path(), Some("game/root.assets"));
+        let report = environment.refresh_source().unwrap();
+        assert!(report.dependencies.is_complete(), "{report:?}");
+        assert_eq!(report.dependencies.loaded.len(), 1);
+        assert!(environment.find_serialized("child.assets").is_some());
+    }
+    let limits = Limits {
+        max_archive_entries: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        Environment::from_filesystem_with_limits(filesystem.clone(), "game/root.assets", limits),
+        Err(Error::LimitExceeded {
+            kind: "asset source split-file part count",
+            ..
+        })
+    ));
+    let limits = Limits {
+        max_archive_entries: 2,
+        ..Limits::default()
+    };
+    assert!(
+        Environment::from_filesystem_with_limits(filesystem, "game/root.assets", limits).is_ok()
+    );
+}
+
+#[test]
 fn retained_memory_source_enforces_catalog_limits() {
     let filesystem = MemoryFileSystem::new([
         ("catalog/root.assets", minimal_v22()),

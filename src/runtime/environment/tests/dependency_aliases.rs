@@ -26,35 +26,37 @@ fn dependency_loading_resolves_numeric_bundle_by_internal_cab_name() {
 
 #[test]
 fn internal_cab_probe_reads_split_bundle_metadata_without_joining_payloads() {
-    let directory = TestDirectory::new("split-internal-cab");
-    let dependency = bundle_bytes(vec![BundleEntry::new(
-        "CAB-split-target",
-        4,
-        scalar_object(42),
-    )]);
-    let midpoint = dependency.len() / 2;
-    let base = directory.path().join("654321");
-    std::fs::write(split_part_path(&base, 0), &dependency[..midpoint]).unwrap();
-    std::fs::write(split_part_path(&base, 1), &dependency[midpoint..]).unwrap();
+    for first in [0, 1] {
+        let directory = TestDirectory::new("split-internal-cab");
+        let dependency = bundle_bytes(vec![BundleEntry::new(
+            "CAB-split-target",
+            4,
+            scalar_object(42),
+        )]);
+        let midpoint = dependency.len() / 2;
+        let base = directory.path().join("654321");
+        std::fs::write(split_part_path(&base, first), &dependency[..midpoint]).unwrap();
+        std::fs::write(split_part_path(&base, first + 1), &dependency[midpoint..]).unwrap();
 
-    let root = scalar_object_with_externals(1, &["archive:/CAB-split-target/CAB-split-target"]);
-    let mut environment = Environment::from_named_bytes("CAB-root", root).unwrap();
-    let report = environment
-        .load_dependencies_from(directory.path())
-        .unwrap();
+        let root = scalar_object_with_externals(1, &["archive:/CAB-split-target/CAB-split-target"]);
+        let mut environment = Environment::from_named_bytes("CAB-root", root).unwrap();
+        let report = environment
+            .load_dependencies_from(directory.path())
+            .unwrap();
 
-    assert!(report.is_complete());
-    assert_eq!(report.loaded.len(), 1);
-    assert_eq!(report.loaded[0].relative_path, PathBuf::from("654321"));
-    let source = environment.find_serialized("CAB-root").unwrap();
-    assert_eq!(
-        PPtr::new(1, 42)
-            .resolve(source, &environment)
-            .unwrap()
-            .info
-            .path_id,
-        42
-    );
+        assert!(report.is_complete());
+        assert_eq!(report.loaded.len(), 1);
+        assert_eq!(report.loaded[0].relative_path, PathBuf::from("654321"));
+        let source = environment.find_serialized("CAB-root").unwrap();
+        assert_eq!(
+            PPtr::new(1, 42)
+                .resolve(source, &environment)
+                .unwrap()
+                .info
+                .path_id,
+            42
+        );
+    }
 }
 
 #[test]
