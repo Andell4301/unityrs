@@ -302,6 +302,10 @@ struct DecodedChannel<'a> {
 enum ComponentKind {
     Float32,
     Float16,
+    UNorm8,
+    SNorm8,
+    UNorm16,
+    SNorm16,
     Unsigned8,
     Signed8,
     Unsigned16,

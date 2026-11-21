@@ -210,6 +210,18 @@ impl DecodedChannel<'_> {
             *component = match self.kind {
                 ComponentKind::Float32 => VertexComponent::Float(reader.read_f32()?),
                 ComponentKind::Float16 => VertexComponent::Float(reader.read_f16()?),
+                ComponentKind::UNorm8 => {
+                    VertexComponent::Float(f32::from(reader.read_u8()?) / 255.0)
+                }
+                ComponentKind::SNorm8 => {
+                    VertexComponent::Float((f32::from(reader.read_i8()?) / 127.0).max(-1.0))
+                }
+                ComponentKind::UNorm16 => {
+                    VertexComponent::Float(f32::from(reader.read_u16()?) / 65535.0)
+                }
+                ComponentKind::SNorm16 => {
+                    VertexComponent::Float((f32::from(reader.read_i16()?) / 32767.0).max(-1.0))
+                }
                 ComponentKind::Unsigned8 => VertexComponent::Unsigned(u32::from(reader.read_u8()?)),
                 ComponentKind::Signed8 => VertexComponent::Signed(i32::from(reader.read_i8()?)),
                 ComponentKind::Unsigned16 => {
@@ -311,8 +323,8 @@ impl DecodedChannel<'_> {
 impl ComponentKind {
     fn size(self) -> usize {
         match self {
-            Self::Unsigned8 | Self::Signed8 => 1,
-            Self::Float16 | Self::Unsigned16 | Self::Signed16 => 2,
+            Self::UNorm8 | Self::SNorm8 | Self::Unsigned8 | Self::Signed8 => 1,
+            Self::Float16 | Self::UNorm16 | Self::SNorm16 | Self::Unsigned16 | Self::Signed16 => 2,
             Self::Float32 | Self::Unsigned32 | Self::Signed32 => 4,
         }
     }
@@ -323,7 +335,8 @@ fn vertex_component_kind(format: i32, version: &UnityVersion) -> Result<Componen
         match format {
             0 => ComponentKind::Float32,
             1 => ComponentKind::Float16,
-            2 | 3 => ComponentKind::Unsigned8,
+            2 => ComponentKind::UNorm8,
+            3 => ComponentKind::Unsigned8,
             4 => ComponentKind::Unsigned32,
             _ => {
                 return Err(Error::unsupported(format!(
@@ -335,10 +348,14 @@ fn vertex_component_kind(format: i32, version: &UnityVersion) -> Result<Componen
         match format {
             0 => ComponentKind::Float32,
             1 => ComponentKind::Float16,
-            2 | 3 | 7 => ComponentKind::Unsigned8,
-            4 | 8 => ComponentKind::Signed8,
-            5 | 9 => ComponentKind::Unsigned16,
-            6 | 10 => ComponentKind::Signed16,
+            2 | 3 => ComponentKind::UNorm8,
+            4 => ComponentKind::SNorm8,
+            5 => ComponentKind::UNorm16,
+            6 => ComponentKind::SNorm16,
+            7 => ComponentKind::Unsigned8,
+            8 => ComponentKind::Signed8,
+            9 => ComponentKind::Unsigned16,
+            10 => ComponentKind::Signed16,
             11 => ComponentKind::Unsigned32,
             12 => ComponentKind::Signed32,
             _ => {
@@ -349,10 +366,14 @@ fn vertex_component_kind(format: i32, version: &UnityVersion) -> Result<Componen
         match format {
             0 => ComponentKind::Float32,
             1 => ComponentKind::Float16,
-            2 | 6 => ComponentKind::Unsigned8,
-            3 | 7 => ComponentKind::Signed8,
-            4 | 8 => ComponentKind::Unsigned16,
-            5 | 9 => ComponentKind::Signed16,
+            2 => ComponentKind::UNorm8,
+            3 => ComponentKind::SNorm8,
+            4 => ComponentKind::UNorm16,
+            5 => ComponentKind::SNorm16,
+            6 => ComponentKind::Unsigned8,
+            7 => ComponentKind::Signed8,
+            8 => ComponentKind::Unsigned16,
+            9 => ComponentKind::Signed16,
             10 => ComponentKind::Unsigned32,
             11 => ComponentKind::Signed32,
             _ => {

@@ -528,3 +528,101 @@ fn legacy_vectors_are_available_without_vertex_data() {
     assert_eq!(mesh.vertex_count, 3);
     assert_eq!(mesh.triangles().unwrap(), vec![vec![[0, 1, 2]]]);
 }
+
+#[test]
+fn normalized_vertex_formats_are_distinct_from_integer_formats() {
+    for (unity, formats) in [
+        ("2018.4.0f1", [3, 4, 5, 6, 7, 8, 9, 10]),
+        ("6000.0.68f1", [2, 3, 4, 5, 6, 7, 8, 9]),
+    ] {
+        for (format, bytes, expected) in [
+            (
+                formats[0],
+                vec![0, 64, 128, 255],
+                [0.0, 64.0 / 255.0, 128.0 / 255.0, 1.0],
+            ),
+            (formats[1], vec![128, 129, 0, 127], [-1.0, -1.0, 0.0, 1.0]),
+            (
+                formats[2],
+                [0_u16, 16384, 32768, 65535]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                [0.0, 16384.0 / 65535.0, 32768.0 / 65535.0, 1.0],
+            ),
+            (
+                formats[3],
+                [i16::MIN, -32767, 0, 32767]
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect(),
+                [-1.0, -1.0, 0.0, 1.0],
+            ),
+            (formats[4], vec![0, 64, 128, 255], [0.0, 64.0, 128.0, 255.0]),
+            (
+                formats[5],
+                vec![128, 129, 0, 127],
+                [-128.0, -127.0, 0.0, 127.0],
+            ),
+            (
+                formats[6],
+                [0_u16, 16384, 32768, 65535]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                [0.0, 16384.0, 32768.0, 65535.0],
+            ),
+            (
+                formats[7],
+                [i16::MIN, -32767, 0, 32767]
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect(),
+                [-32768.0, -32767.0, 0.0, 32767.0],
+            ),
+        ] {
+            assert_eq!(
+                decode_test_colors(unity, format, bytes),
+                vec![expected],
+                "{unity} format{format}"
+            );
+        }
+    }
+    for unity in ["5.6.0f1", "2018.4.0f1"] {
+        assert_eq!(
+            decode_test_colors(unity, 2, vec![0, 64, 128, 255]),
+            vec![[0.0, 64.0 / 255.0, 128.0 / 255.0, 1.0]]
+        );
+    }
+}
+
+fn decode_test_colors(unity: &str, format: u64, bytes: Vec<u8>) -> Vec<[f32; 4]> {
+    let unity = version(unity);
+    let color_channel = if unity.major >= 2018 { 3 } else { 2 };
+    let mut channels = (0..=color_channel)
+        .map(|_| {
+            object([
+                ("stream", uint(0)),
+                ("offset", uint(0)),
+                ("format", uint(0)),
+                ("dimension", uint(0)),
+            ])
+        })
+        .collect::<Vec<_>>();
+    channels[color_channel] = object([
+        ("stream", uint(0)),
+        ("offset", uint(0)),
+        ("format", uint(format)),
+        ("dimension", uint(4)),
+    ]);
+    let vertex_data = object([
+        ("m_VertexCount", uint(1)),
+        ("m_Channels", Value::Array(channels)),
+        ("m_DataSize", Value::Bytes(bytes)),
+    ]);
+    let mut fields = empty_mesh_fields("Colors", Vec::new(), Vec::new());
+    fields.push(Field::new("m_VertexData", vertex_data));
+    Mesh::from_value(&Value::Struct(fields), &unity, ByteOrder::Little, None)
+        .unwrap()
+        .colors
+}
