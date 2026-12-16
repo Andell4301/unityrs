@@ -19,13 +19,24 @@ impl<'a> ObjectRef<'a> {
         resources: Option<&ResourceStore>,
         flip: bool,
     ) -> Result<Vec<RgbaImage>> {
+        self.decode_texture2d_mipmaps_from(resources, flip, 0)
+    }
+
+    /// Decodes the suffix beginning at the given serialized mip level (zero is
+    /// the largest). Skipped levels still participate in payload validation.
+    pub fn decode_texture2d_mipmaps_from(
+        &self,
+        resources: Option<&ResourceStore>,
+        flip: bool,
+        first_level: usize,
+    ) -> Result<Vec<RgbaImage>> {
         let value = self.parse_value()?;
         let texture = match resources {
             Some(resources) => self.texture2d_from_value_with_resources(&value, resources)?,
             None => self.texture2d_from_value(&value)?,
         };
         let version = self.unity_version()?;
-        texture.decode_mipmaps(
+        texture.decode_mipmaps_from(
             (
                 u32::from(version.major),
                 u32::from(version.minor),
@@ -34,6 +45,7 @@ impl<'a> ObjectRef<'a> {
             ),
             self.file.target_platform,
             flip,
+            first_level,
         )
     }
 
@@ -279,6 +291,18 @@ impl Texture2DData {
         platform: BuildTarget,
         flip: bool,
     ) -> Result<Vec<RgbaImage>> {
+        self.decode_mipmaps_from(version, platform, flip, 0)
+    }
+
+    /// Decodes first_level through the smallest serialized level. Every level's
+    /// byte range is checked, including those skipped before the returned suffix.
+    pub fn decode_mipmaps_from(
+        &self,
+        version: TextureVersion,
+        platform: BuildTarget,
+        flip: bool,
+        first_level: usize,
+    ) -> Result<Vec<RgbaImage>> {
         let width = u32::try_from(self.width)
             .map_err(|_| Error::parse(format!("negative texture width {}", self.width)))?;
         let height = u32::try_from(self.height)
@@ -288,6 +312,11 @@ impl Texture2DData {
             .map_err(|_| Error::parse(format!("invalid Texture2D mip count {mip_count}")))?;
         if mip_count == 0 {
             return Err(Error::parse("Texture2D mip count must be at least one"));
+        }
+        if first_level >= mip_count {
+            return Err(Error::parse(format!(
+                "Texture2D first mip level {first_level} is outside the {mip_count}-level chain"
+            )));
         }
         if self.image_count != 1 {
             return Err(Error::unsupported(format!(
@@ -321,7 +350,7 @@ impl Texture2DData {
             ));
         }
         let texture_format = TextureFormat::from(self.format);
-        let mut images = Vec::with_capacity(mip_count);
+        let mut images = Vec::with_capacity(mip_count - first_level);
         let mut offset = 0usize;
         let mut mip_width = width;
         let mut mip_height = height;
@@ -337,16 +366,18 @@ impl Texture2DData {
                     self.image_data.len()
                 ))
             })?;
-            images.push(parse_image_data(
-                data,
-                mip_width,
-                mip_height,
-                texture_format,
-                version,
-                platform,
-                platform_blob,
-                flip,
-            )?);
+            if level >= first_level {
+                images.push(parse_image_data(
+                    data,
+                    mip_width,
+                    mip_height,
+                    texture_format,
+                    version,
+                    platform,
+                    platform_blob,
+                    flip,
+                )?);
+            }
             offset = end;
             mip_width = (mip_width / 2).max(1);
             mip_height = (mip_height / 2).max(1);

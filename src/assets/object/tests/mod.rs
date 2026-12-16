@@ -75,3 +75,32 @@ fn complete_mip_decode_rejects_a_truncated_chain() {
         .unwrap_err();
     assert!(error.to_string().contains("mip 1"));
 }
+
+#[test]
+fn mip_suffix_starts_at_the_requested_image_and_checks_the_whole_payload() {
+    let decode = |texture: &Texture2DData, first| {
+        texture.decode_mipmaps_from((6000, 0, 68, 1), BuildTarget::ANDROID, false, first)
+    };
+    let bytes = (0..20).collect();
+    let mut texture = rgba32_two_mip_texture(bytes);
+    let images = decode(&texture, 1).unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].dimensions(), (1, 1));
+    assert_eq!(images[0].as_raw(), &[16, 17, 18, 19]);
+    assert!(decode(&texture, 2).is_err());
+
+    texture.complete_image_size = Some(19);
+    assert!(
+        decode(&texture, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("m_CompleteImageSize")
+    );
+    texture.image_data.truncate(15);
+    assert!(
+        decode(&texture, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("mip 0 needs byte range")
+    );
+}
