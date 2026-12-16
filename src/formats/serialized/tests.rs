@@ -49,10 +49,10 @@ fn minimal_v22() -> Vec<u8> {
     file.into_inner()
 }
 
-fn minimal_v22_with_object() -> Vec<u8> {
+fn minimal_v22_with_object(class_id: i32) -> Vec<u8> {
     let mut file = SerializedFile::from_bytes(minimal_v22()).unwrap();
     file.types.push(SerializedType {
-        class_id: 49,
+        class_id,
         is_stripped_type: Some(false),
         script_type_index: -1,
         script_id: None,
@@ -66,8 +66,8 @@ fn minimal_v22_with_object() -> Vec<u8> {
         type_dependencies: None,
     });
     let mut object = lookup_object(42);
-    object.type_id = 49;
-    object.class_id = 49;
+    object.type_id = class_id;
+    object.class_id = class_id;
     object.raw_type_id = 0;
     object.type_index = 0;
     file.objects.push(object);
@@ -497,6 +497,84 @@ fn platform_update_round_trips_through_rebuild() {
 }
 
 #[test]
+fn texture_array_object_decodes_streamed_layers_for_the_file_platform() {
+    use crate::bundle::{BundleEntry, UnityBundle};
+    use crate::enums::ClassIDType;
+    use crate::resource::ResourceStore;
+    use crate::value::Field;
+
+    let bytes = minimal_v22_with_object(ClassIDType::TEXTURE2_D_ARRAY.value());
+    let mut file = SerializedFile::from_bytes(bytes).unwrap();
+    file.set_target_platform(BuildTarget::XBOX360);
+    let settings = Value::Struct(vec![
+        Field::new("m_FilterMode", Value::Int(0)),
+        Field::new("m_Aniso", Value::Int(0)),
+        Field::new("m_MipBias", Value::Float32(0.0)),
+        Field::new("m_WrapU", Value::Int(0)),
+        Field::new("m_WrapV", Value::Int(0)),
+        Field::new("m_WrapW", Value::Int(0)),
+    ]);
+    let stream = Value::Struct(vec![
+        Field::new("offset", Value::UInt(2)),
+        Field::new("size", Value::UInt(16)),
+        Field::new("path", Value::String("archive:/layers.resS".into())),
+    ]);
+    let mut value = Value::Struct(vec![
+        Field::new("m_Name", Value::String("layers".into())),
+        Field::new("m_ForcedFallbackFormat", Value::Int(0)),
+        Field::new("m_DownscaleFallback", Value::Bool(false)),
+        Field::new("m_IsAlphaChannelOptional", Value::Bool(false)),
+        Field::new("m_ColorSpace", Value::Int(1)),
+        Field::new("m_Format", Value::Int(96)), // BC1
+        Field::new("m_Width", Value::Int(4)),
+        Field::new("m_Height", Value::Int(4)),
+        Field::new("m_Depth", Value::Int(2)),
+        Field::new("m_MipCount", Value::Int(1)),
+        Field::new("m_DataSize", Value::UInt(16)),
+        Field::new("m_TextureSettings", settings),
+        Field::new("m_UsageMode", Value::Int(0)),
+        Field::new("m_IsReadable", Value::Bool(true)),
+        Field::new("image data", Value::Bytes(Vec::new())),
+        Field::new("m_StreamData", stream),
+    ]);
+    file.write_object_value(42, &value).unwrap();
+    let mut file = SerializedFile::from_bytes(file.save().unwrap()).unwrap();
+    let object = file.object_ref(42).unwrap();
+
+    // BC1 in Xbox 360 byte order. The first layer has a black last row.
+    let data = vec![
+        0, 0, // stream offset
+        0xf8, 0, 0, 0, 0, 0, 0x55, 0, // red and black
+        0x07, 0xe0, 0, 0, 0, 0, 0, 0, // green
+    ];
+    let mut resources = ResourceStore::default();
+    resources.insert("layers.resS", data.clone()).unwrap();
+    let layers = object
+        .decode_texture2d_array(Some(&resources), false)
+        .unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(layers[0].get_pixel(0, 3).0, [0, 0, 0, 255]);
+    assert_eq!(layers[1].get_pixel(0, 0).0, [0, 255, 0, 255]);
+
+    value.set("image data", Value::Bytes(data[2..].to_vec()));
+    let mut bundle = UnityBundle::new_unityfs(7, "5.x.x", "2022.3.62f2");
+    bundle.push_entry(BundleEntry::new("layers.resS", 0, data));
+    let bundled = ObjectRef::new(object.info, &file, Some(&bundle));
+    assert_eq!(bundled.decode_texture2d_array(None, false).unwrap(), layers);
+
+    file.write_object_value(42, &value).unwrap();
+    let inline = file
+        .object_ref(42)
+        .unwrap()
+        .decode_texture2d_array(None, true)
+        .unwrap();
+    assert_eq!(inline[0].get_pixel(0, 0).0, [0, 0, 0, 255]);
+    assert_eq!(inline[0].get_pixel(0, 3).0, [255, 0, 0, 255]);
+    assert_eq!(inline[1], layers[1]);
+}
+
+#[test]
 fn object_lookup_handles_sorted_and_publicly_reordered_tables() {
     let mut file = SerializedFile::from_bytes(minimal_v22()).unwrap();
     file.objects = vec![lookup_object(1), lookup_object(2), lookup_object(3)];
@@ -524,7 +602,7 @@ fn parsing_reuses_the_input_allocation() {
 
 #[test]
 fn parsing_can_share_a_range_of_parent_storage() {
-    let bytes = minimal_v22_with_object();
+    let bytes = minimal_v22_with_object(49);
     let start = 7usize;
     let mut storage = vec![0xa5; start];
     storage.extend_from_slice(&bytes);

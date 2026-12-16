@@ -117,6 +117,33 @@ fn compressed_mesh_streams_attributes_signs_and_skin_directly() {
 }
 
 #[test]
+fn third_compressed_uv_set_starts_after_both_previous_sets() {
+    let mut mesh = mesh_without_indices(Vec::new());
+    let compressed = object([
+        ("m_UVInfo", uint(0x565)), // UV0, UV1 and UV2 have 2, 3 and 2 components.
+        (
+            "m_UV",
+            packed_value(&[0, 1, 2, 3, 4, 5, 6], 3, Some(7.0), Some(0.0)),
+        ),
+    ]);
+    mesh.decompress_compressed_mesh(&compressed).unwrap();
+    let uv2 = mesh.uv_channels[2].as_ref().unwrap();
+    assert_eq!(uv2.values[0][..2], [5.0, 6.0]);
+}
+
+#[test]
+fn compressed_skin_infers_the_fourth_weight_from_the_remaining_units() {
+    let mut mesh = mesh_without_indices(Vec::new());
+    let compressed = object([
+        ("m_Weights", packed_value(&[10, 9, 7], 5, None, None)),
+        ("m_BoneIndices", packed_value(&[1, 2, 3, 4], 3, None, None)),
+    ]);
+    mesh.decompress_compressed_mesh(&compressed).unwrap();
+    assert_eq!(mesh.bone_weights[0][3], 5.0 / 31.0);
+    assert_eq!(mesh.bone_indices[0][3], 4);
+}
+
+#[test]
 fn pre_five_compressed_bind_poses_stream_into_matrices() {
     let compressed = object([
         ("m_Vertices", packed_value(&[0; 3], 0, Some(0.0), Some(0.0))),

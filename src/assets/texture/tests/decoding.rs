@@ -194,18 +194,32 @@ fn bounded_block_decode_matches_whole_image_decoder() {
 
 #[test]
 fn decodes_half_float_and_signed_channels() {
-    let mut half_pixel = Vec::new();
-    for value in [0.0_f32, 0.5, 1.0, 0.25] {
-        append_f16(&mut half_pixel, value);
+    let mut half_pixels = Vec::new();
+    for value in [0.0_f32, 0.5, 1.0, 0.25, -1.0, f32::NAN, 2.0, 0.75] {
+        append_f16(&mut half_pixels, value);
     }
-    let half = decode_raw_test(&half_pixel, 1, 1, TextureFormat::RGBA_HALF);
+    let half = decode_raw_test(&half_pixels, 2, 1, TextureFormat::RGBA_HALF);
     assert_eq!(half.get_pixel(0, 0).0, [0, 128, 255, 64]);
+    assert_eq!(half.get_pixel(1, 0).0, [0, 0, 255, 191]);
 
     let signed = decode_raw_test(&[0x80, 0x00, 0x7f], 3, 1, TextureFormat::R8_SIGNED);
     assert_eq!(
         signed.as_raw(),
         &[0, 0, 0, 255, 128, 0, 0, 255, 255, 0, 0, 255]
     );
+}
+
+#[test]
+fn rgb9e5_rounds_and_clamps_channels_with_a_shared_exponent() {
+    // Exponents 15 and 16 scale the mantissas by 1/512 and 1/256 respectively.
+    let pixels = [
+        (15_u32 << 27) | (384 << 18) | (256 << 9) | 1,
+        (16_u32 << 27) | (511 << 18) | (128 << 9) | 64,
+    ];
+    let data = pixels.map(u32::to_le_bytes);
+    let image = decode_raw_test(data.as_flattened(), 2, 1, TextureFormat::RGB9E5_FLOAT);
+    assert_eq!(image.get_pixel(0, 0).0, [0, 128, 191, 255]);
+    assert_eq!(image.get_pixel(1, 0).0, [64, 128, 255, 255]);
 }
 
 #[test]

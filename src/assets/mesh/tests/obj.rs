@@ -34,6 +34,35 @@ fn exports_obj_with_negated_x_axis_and_reversed_winding() {
 }
 
 #[test]
+fn obj_exports_normalized_uv_coordinates() {
+    let mut mesh = mesh_without_indices(Vec::new());
+    let channel = |format, dimension| {
+        object([
+            ("stream", uint(0)),
+            ("offset", uint(0)),
+            ("format", uint(format)),
+            ("dimension", uint(dimension)),
+        ])
+    };
+    let mut channels = vec![channel(0, 0); 4];
+    channels.push(channel(4, 2)); // UV0 as UNorm16
+    let data = [65535_u16, 32768]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let vertex_data = object([
+        ("m_VertexCount", uint(1)),
+        ("m_Channels", Value::Array(channels)),
+        ("m_DataSize", Value::Bytes(data)),
+    ]);
+    let root = object([("m_VertexData", vertex_data)]);
+    mesh.read_vertex_data(&root, ByteOrder::Little, None)
+        .unwrap();
+    let obj = mesh.export_obj(None).unwrap();
+    assert!(obj.contains("\nvt 1 0.500007629\n"));
+}
+
+#[test]
 fn obj_floats_match_python_general_formatting() {
     let mut output = String::new();
     let mut buffer = String::new();

@@ -1,6 +1,17 @@
-//! Texture2D payload resolution, decoding, and image replacement.
+//! Texture payload resolution, decoding, and image replacement.
 
 use super::*;
+use crate::texture_array::Texture2DArray;
+use crate::version::UnityVersion;
+
+fn texture_version(version: &UnityVersion) -> TextureVersion {
+    (
+        u32::from(version.major),
+        u32::from(version.minor),
+        u32::from(version.build),
+        u32::from(version.type_number),
+    )
+}
 
 impl<'a> ObjectRef<'a> {
     /// Decodes a Texture2D using the asset file's version and target platform.
@@ -11,6 +22,40 @@ impl<'a> ObjectRef<'a> {
     ) -> Result<RgbaImage> {
         let value = self.parse_value()?;
         self.decode_texture2d_from_value(&value, resources, flip)
+    }
+
+    /// Decodes the top mip of each Texture2DArray layer in storage order,
+    /// using the asset file's version, target platform and limits.
+    /// Set `flip` to return each layer with a top-left origin. Streamed layers
+    /// use the supplied resource store or, if omitted, the attached bundle.
+    pub fn decode_texture2d_array(
+        &self,
+        resources: Option<&ResourceStore>,
+        flip: bool,
+    ) -> Result<Vec<RgbaImage>> {
+        let limits = self.file.limits();
+        let mut value = self.parse_value()?;
+        let array = Texture2DArray::take_from_value(&mut value, limits)?;
+        let platform_blob = borrow_optional_bytes(value.get("m_PlatformBlob"))?;
+        let mut bundle_resources;
+        let resources = if resources.is_none()
+            && array.image_data.as_ref().is_none_or(Vec::is_empty)
+            && let Some(bundle) = self.bundle
+        {
+            bundle_resources = ResourceStore::new(limits);
+            bundle_resources.extend_bundle(bundle)?;
+            Some(&bundle_resources)
+        } else {
+            resources
+        };
+        array.decode_images_with_limits(
+            texture_version(self.unity_version()?),
+            self.file.target_platform,
+            (!platform_blob.is_empty()).then_some(platform_blob.as_ref()),
+            flip,
+            resources,
+            limits,
+        )
     }
 
     /// Decodes every serialized Texture2D mip level, largest to smallest.
@@ -35,14 +80,8 @@ impl<'a> ObjectRef<'a> {
             Some(resources) => self.texture2d_from_value_with_resources(&value, resources)?,
             None => self.texture2d_from_value(&value)?,
         };
-        let version = self.unity_version()?;
         texture.decode_mipmaps_from(
-            (
-                u32::from(version.major),
-                u32::from(version.minor),
-                u32::from(version.build),
-                u32::from(version.type_number),
-            ),
+            texture_version(self.unity_version()?),
             self.file.target_platform,
             flip,
             first_level,
@@ -184,12 +223,7 @@ impl<'a> ObjectRef<'a> {
             width,
             height,
             TextureFormat::from(format),
-            (
-                u32::from(version.major),
-                u32::from(version.minor),
-                u32::from(version.build),
-                u32::from(version.type_number),
-            ),
+            texture_version(version),
             self.file.target_platform,
             (!platform_blob.is_empty()).then_some(platform_blob.as_ref()),
             flip,
@@ -211,7 +245,7 @@ impl<'a> ObjectRef<'a> {
         Ok(texture)
     }
 
-    pub(super) fn unity_version(&self) -> Result<&crate::version::UnityVersion> {
+    pub(super) fn unity_version(&self) -> Result<&UnityVersion> {
         self.file.parsed_unity_version.as_ref().ok_or_else(|| {
             Error::parse(format!(
                 "asset file has no parseable Unity version: {:?}",

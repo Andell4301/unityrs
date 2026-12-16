@@ -79,6 +79,20 @@ fn decodes_inline_slices() {
 }
 
 #[test]
+fn taking_inline_data_reuses_the_buffer_and_checks_its_full_length() {
+    let bytes = vec![1, 2, 3, 4, 5];
+    let original = bytes.as_ptr();
+    let mut value = array_value(Some(Value::Bytes(bytes)), 1, 4);
+    let limits = Limits {
+        max_input_size: 4,
+        ..Limits::default()
+    };
+    assert!(Texture2DArray::take_from_value(&mut value, limits).is_err());
+    let array = Texture2DArray::take_from_value(&mut value, Limits::default()).unwrap();
+    assert_eq!(array.payload(None).unwrap().as_ptr(), original);
+}
+
+#[test]
 fn resolves_streamed_slices() {
     let mut value = array_value(Some(Value::Bytes(Vec::new())), 2, 8);
     let stream = Value::Struct(vec![

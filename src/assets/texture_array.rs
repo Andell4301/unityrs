@@ -90,6 +90,8 @@ pub struct Texture2DArray {
 }
 
 impl Texture2DArray {
+    const IMAGE_FIELDS: [&'static str; 3] = ["image_data", "image data", "m_ImageData"];
+
     pub fn from_dynamic(object: &DynamicObject) -> Result<Self> {
         Self::from_value(&object.value)
     }
@@ -103,6 +105,34 @@ impl Texture2DArray {
     }
 
     pub fn from_value_with_limits(value: &Value, limits: Limits) -> Result<Self> {
+        let mut array = Self::from_metadata(value, limits)?;
+        array.image_data = optional_bytes(find_value(value, &Self::IMAGE_FIELDS), limits)?;
+        Ok(array)
+    }
+
+    /// Reuse the decoded TypeTree's byte buffer when the caller owns the object.
+    pub(crate) fn take_from_value(value: &mut Value, limits: Limits) -> Result<Self> {
+        let mut array = Self::from_metadata(value, limits)?;
+        for name in Self::IMAGE_FIELDS {
+            if let Some(field) = value.get_mut(name) {
+                array.image_data = match field {
+                    Value::Bytes(bytes) => {
+                        check_size_limit(
+                            "Texture2DArray inline data",
+                            bytes.len(),
+                            limits.max_input_size,
+                        )?;
+                        Some(std::mem::take(bytes))
+                    }
+                    _ => optional_bytes(Some(field), limits)?,
+                };
+                break;
+            }
+        }
+        Ok(array)
+    }
+
+    fn from_metadata(value: &Value, limits: Limits) -> Result<Self> {
         if value.as_fields().is_none() && value.as_object().is_none() {
             return Err(Error::parse(
                 "Texture2DArray root is not a struct or object",
@@ -123,8 +153,6 @@ impl Texture2DArray {
         let is_readable = required_bool(value, &["m_IsReadable"], "Texture2DArray readability")?;
 
         check_size_limit("Texture2DArray data", data_size, limits.max_input_size)?;
-        let image_data =
-            optional_bytes(value, &["image_data", "image data", "m_ImageData"], limits)?;
         let stream_data = optional_stream(value, limits)?;
 
         let array = Self {
@@ -137,7 +165,7 @@ impl Texture2DArray {
             mip_count,
             color_space,
             is_readable,
-            image_data,
+            image_data: None,
             stream_data,
             downscale_fallback: optional_bool(value, &["m_DownscaleFallback"])?,
             forced_fallback_format: optional_i32(value, &["m_ForcedFallbackFormat"])?,
@@ -188,9 +216,9 @@ impl Texture2DArray {
             .data())
     }
 
-    /// Decodes every element flipped to top-down image orientation. Use
-    /// [`Self::decode_images`] to keep Unity's bottom-up layout or to pass a
-    /// platform blob.
+    /// Decodes every layer top-down without platform-specific transformations.
+    /// Use [`crate::ObjectRef::decode_texture2d_array`] to apply the asset file's
+    /// target platform, or [`Self::decode_images`] to specify it explicitly.
     pub fn images(
         &self,
         version: TextureVersion,
@@ -429,8 +457,8 @@ fn optional_string(
     Ok(Some(string.clone()))
 }
 
-fn optional_bytes(value: &Value, names: &[&str], limits: Limits) -> Result<Option<Vec<u8>>> {
-    let Some(field) = find_value(value, names) else {
+fn optional_bytes(field: Option<&Value>, limits: Limits) -> Result<Option<Vec<u8>>> {
+    let Some(field) = field else {
         return Ok(None);
     };
     if matches!(field, Value::Null) {

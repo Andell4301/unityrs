@@ -100,6 +100,8 @@ fn main() -> Result<()> {
 
 The result is an `image::RgbaImage`, so `image.save("out.png")` and the rest of the `image` ecosystem work directly. `ObjectRef` also offers `parse()` and `parse_value()` for the raw TypeTree, plus `as_mesh`, `as_audio_clip`, `as_font`, `as_mono_behaviour`, `as_game_object`, `export_shader` and `decode_texture2d_mipmaps`.
 
+For a `Texture2DArray`, call `object.decode_texture2d_array(Some(&resources), true)?` to get one `RgbaImage` per layer in array order. It decodes the largest stored mip of each layer using the asset file's target platform and reads streamed data when the inline payload is empty.
+
 ### Extract to disk
 
 ```rust
