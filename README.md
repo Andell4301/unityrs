@@ -82,6 +82,44 @@ For a seekable stream, use `Environment::from_reader(reader)` or `Environment::f
 
 To fetch a single dependency on demand, call `environment.resolve_pptr_from(source_name, pointer, directory)` or `environment.resource_slice_from(name, offset, size, directory)`. Each successful lookup keeps the loaded file in the environment. With a retained `AssetFileSystem`, use `resolve_pptr_from_source` or `resource_slice_from_source` and omit the directory.
 
+### Read one bundle member at a time
+
+For a single bundle, `UnityFile::from_reader` and `from_named_reader` accept any `Read + Seek` input, including a seekable archive entry. Reading starts at byte zero. Ordinary UnityFS bundles decompress block by block into shared storage. Other formats use a bounded buffer. Both methods have `_with_limits` variants.
+
+```rust
+use std::fs::File;
+use unityrs::{Result, UnityFile, enums::ClassIDType};
+
+fn main() -> Result<()> {
+    let input = File::open("Bundles/characters.bundle")?;
+    let UnityFile::Bundle(bundle) = UnityFile::from_reader(input)? else {
+        return Ok(());
+    };
+    for (entry, result) in bundle.serialized_entries() {
+        let file = match result {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("Skipping {} ({error})", entry.name);
+                continue;
+            }
+        };
+        for object in file.object_refs_in(Some(&bundle)) {
+            if object.class_id() == ClassIDType::TEXTURE2_D.value() {
+                let texture = object.decode_texture2d_with_info(None, true)?;
+                if let Some(image) = texture.image {
+                    println!("{} {}x{}", texture.name, image.width(), image.height());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+`serialized_entries()` visits direct asset files in directory order. Each parsed file shares the bundle's decompressed bytes, so keeping a file alive also keeps that storage alive. A missing engine version falls back to the bundle revision when available. Use `Environment` for recursive traversal and references across files.
+
+`decode_texture2d_with_info` returns the name, raw format, image count and top mip in one pass. An empty texture has `image: None`. A broken stream reference returns an error. To borrow the encoded bytes yourself, use `bundle.resolve_stream_slice(path, offset, size)`.
+
 ### Inspect components and scripts
 
 On a GameObject, `object.component(ClassIDType::TRANSFORM, &environment)?` returns the first component with that exact class ID. For UI objects, request `ClassIDType::RECT_TRANSFORM`. Call `as_transform()` on either to read its local pose, parent and children. Use `as_animator()` for an Animator's avatar and controller. For a standalone file, `component_local` handles local references. To enumerate references in file order, use `component_pointers()`.
@@ -153,6 +191,8 @@ Use `extract_assets` to get the encoded bytes in memory instead, or `extract_ass
 
 Textures and sprites use the suggested file extension when it selects a supported image format. Missing or unsupported extensions default to PNG. JPEG drops alpha and GIF reduces the colour palette. Sprites sharing an atlas reuse decoded pages during extraction, with a cache capped at 16 pages and 64 MiB.
 
+For custom exporters, `checked_export_path("Assets/UI/icon.png", 1)?` returns `UI/icon.png`. It accepts both slash styles and rejects absolute paths and parent components even inside a discarded prefix. The check only examines the path string. Use `write_extracted_assets` for the library's filesystem checks.
+
 ### Edit and write back
 
 ```rust
@@ -177,6 +217,8 @@ fn main() -> Result<()> {
 Objects re-encode through their own TypeTree, so a write that does not fit the schema fails. Strings preserve their original bytes even when they contain invalid UTF-8. `Environment::save` rebuilds a single root, including nested bundles, web archives and ZIPs.
 
 For multiple roots, `environment.save_changed()?` returns `(name, bytes)` pairs in load order for roots with tracked edits, including changes to nested objects and resources. Saving leaves the edits in place. Call `SerializedFile::mark_changed()` after editing public metadata directly. For untracked edits such as renaming a ZIP member directly, save the affected root with `entry.save()` or use `environment.save_all()`.
+
+To update target platform metadata, `bundle.save_with_platform_report(BuildTarget::WEB_GL)?` returns the saved `bytes` and one `(name, outcome)` per directory entry. Import `unityrs::enums::BuildTarget` and match on `unityrs::PlatformRewrite` to distinguish `Patched`, `AlreadyTarget`, `Skipped` and `Failed`. Failed members retain their original bytes. Check the outcomes before writing if partial success is unacceptable. Changing metadata leaves platform-specific payloads in their original encoding.
 
 ### Bound the parser
 

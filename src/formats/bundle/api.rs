@@ -3,10 +3,10 @@
 use super::{
     ARCHIVE_BLOCKS_AND_DIRECTORY_COMBINED, ARCHIVE_BLOCKS_INFO_AT_END, AssetBundleKey, BlockInfo,
     BundleEntry, BundleFormat, BundlePacker, BundlePackerFlags, Compression,
-    CompressionCodecRegistry, DirectoryNode, Error, LegacyHeader, Limits, Result, SerializedFile,
-    UnityBundle, check_limit, copy_bytes, engine_requires_version_six_alignment, is_resource_name,
-    parse_bundle, path_basename, preserved_text_bytes, reserve_exact, split_extension,
-    strip_archive_prefix, validate_common_header, warn, write_file_system, write_legacy,
+    CompressionCodecRegistry, DirectoryNode, Error, LegacyHeader, Limits, Result, UnityBundle,
+    check_limit, copy_bytes, engine_requires_version_six_alignment, is_resource_name, parse_bundle,
+    path_basename, preserved_text_bytes, reserve_exact, split_extension, strip_archive_prefix,
+    validate_common_header, warn, write_file_system, write_legacy,
 };
 
 impl UnityBundle {
@@ -354,6 +354,18 @@ impl UnityBundle {
 
     /// Reads a range from a streamed resource entry.
     pub fn resolve_stream(&self, raw_path: &str, offset: usize, size: usize) -> Result<Vec<u8>> {
+        let bytes = self.resolve_stream_slice(raw_path, offset, size)?;
+        copy_bytes(bytes, "bundle resource slice")
+    }
+
+    /// Borrows the checked byte range from the matching resource in this bundle.
+    /// Uses the same filename and suffix fallbacks as [`Self::resolve_stream`].
+    pub fn resolve_stream_slice(
+        &self,
+        raw_path: &str,
+        offset: usize,
+        size: usize,
+    ) -> Result<&[u8]> {
         let basename = strip_archive_prefix(raw_path);
         let (stem, _) = split_extension(basename);
         let suffixes = [".resource", ".assets.resS", ".resS"];
@@ -393,25 +405,26 @@ impl UnityBundle {
         let end = offset
             .checked_add(size)
             .ok_or(Error::Overflow("stream resource range"))?;
-        let bytes = entry.data().get(offset..end).ok_or_else(|| {
+        entry.data().get(offset..end).ok_or_else(|| {
             Error::stream(format!(
                 "resource {:?} range {offset}..{end} exceeds {} bytes",
                 entry.name,
                 entry.len()
             ))
-        })?;
-        copy_bytes(bytes, "bundle resource slice")
+        })
     }
 
     /// Patches the target platform of each serialized-file entry, then saves
     /// with the original layout and compression flags.
+    /// Use [`Self::save_with_platform_report`] to inspect individual outcomes.
     pub fn save_with_platform(mut self, platform: u32) -> Result<Vec<u8>> {
         for entry in &mut self.entries {
             if is_resource_name(&entry.name) {
                 continue;
             }
-            let data = copy_bytes(entry.data(), "serialized bundle entry")?;
-            let parsed = match SerializedFile::from_bytes(data) {
+            // Preserve this API's original per-file defaults. The report API
+            // inherits the bundle limits and exposes any per-file errors.
+            let parsed = match entry.parse_serialized(Limits::default()) {
                 Ok(file) => file,
                 Err(_) => continue,
             };

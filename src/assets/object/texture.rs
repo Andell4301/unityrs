@@ -4,6 +4,25 @@ use super::*;
 use crate::texture_array::Texture2DArray;
 use crate::version::UnityVersion;
 
+/// A Texture2D's identifying fields and top mip, without retaining the encoded payload.
+#[derive(Debug)]
+pub struct DecodedTexture2D {
+    pub name: String,
+    /// Raw Unity `TextureFormat` value.
+    pub format: i32,
+    pub image_count: i32,
+    /// Absent when the texture has neither inline data nor a declared stream.
+    pub image: Option<RgbaImage>,
+}
+
+struct TextureInput<'a> {
+    width: i32,
+    height: i32,
+    format: i32,
+    image_data: Cow<'a, [u8]>,
+    platform_blob: Cow<'a, [u8]>,
+}
+
 fn texture_version(version: &UnityVersion) -> TextureVersion {
     (
         u32::from(version.major),
@@ -22,6 +41,33 @@ impl<'a> ObjectRef<'a> {
     ) -> Result<RgbaImage> {
         let value = self.parse_value()?;
         self.decode_texture2d_from_value(&value, resources, flip)
+    }
+
+    /// Reads metadata and decodes the top mip in one pass, using this file's
+    /// version, platform and limits. Set `flip` for a top-left image origin.
+    ///
+    /// Inline data takes precedence over the attached bundle, then `resources`.
+    /// A missing or out-of-bounds declared stream returns an error. A texture
+    /// with no payload still returns its metadata with `image` set to `None`.
+    pub fn decode_texture2d_with_info(
+        &self,
+        resources: Option<&ResourceStore>,
+        flip: bool,
+    ) -> Result<DecodedTexture2D> {
+        let value = self.parse_value()?;
+        let input = self.texture_input(&value, resources, true)?;
+        let format = input.format;
+        let image = if input.image_data.is_empty() {
+            None
+        } else {
+            Some(self.decode_texture_input(input, flip, self.file.limits(), false)?)
+        };
+        Ok(DecodedTexture2D {
+            name: value.get_str("m_Name").unwrap_or_default().to_owned(),
+            format,
+            image_count: value.get_i32("m_ImageCount").unwrap_or(1),
+            image,
+        })
     }
 
     /// Decodes the top mip of each Texture2DArray layer in storage order,
@@ -94,13 +140,8 @@ impl<'a> ObjectRef<'a> {
         resources: Option<&ResourceStore>,
         flip: bool,
     ) -> Result<RgbaImage> {
-        self.decode_texture2d_from_value_with_limits(
-            value,
-            resources,
-            flip,
-            self.file.limits(),
-            false,
-        )
+        let input = self.texture_input(value, resources, false)?;
+        self.decode_texture_input(input, flip, self.file.limits(), false)
     }
 
     pub(crate) fn decode_texture2d_with_limits(
@@ -110,44 +151,33 @@ impl<'a> ObjectRef<'a> {
         limits: Limits,
     ) -> Result<RgbaImage> {
         let value = self.parse_value()?;
-        self.decode_texture2d_from_value_with_limits(&value, resources, flip, limits, true)
+        let input = self.texture_input(&value, resources, false)?;
+        self.decode_texture_input(input, flip, limits, true)
     }
 
-    fn decode_texture2d_from_value_with_limits(
-        &self,
-        value: &Value,
-        resources: Option<&ResourceStore>,
-        flip: bool,
-        limits: Limits,
-        enforce_input_limit: bool,
-    ) -> Result<RgbaImage> {
+    fn texture_input<'b>(
+        &'b self,
+        value: &'b Value,
+        resources: Option<&'b ResourceStore>,
+        require_stream: bool,
+    ) -> Result<TextureInput<'b>> {
         ensure_object_root(value)?;
-        let width = value.get("m_Width").and_then(Value::as_i32).unwrap_or(0);
-        let height = value.get("m_Height").and_then(Value::as_i32).unwrap_or(0);
-        let format = value
-            .get("m_TextureFormat")
-            .and_then(Value::as_i32)
-            .unwrap_or(0);
-        let inline_data =
+        let mut image_data =
             borrow_optional_bytes(value.get("image_data").or_else(|| value.get("image data")))?;
 
         let stream = value.get("m_StreamData");
         let stream_path = stream
-            .and_then(|stream| stream.get("path"))
-            .and_then(Value::as_str)
+            .and_then(|stream| stream.get_str("path"))
             .unwrap_or("");
         let stream_offset = stream
-            .and_then(|stream| stream.get("offset"))
-            .and_then(Value::as_u64)
+            .and_then(|stream| stream.get_u64("offset"))
             .unwrap_or(0);
         let stream_size = stream
-            .and_then(|stream| stream.get("size"))
-            .and_then(Value::as_u64)
+            .and_then(|stream| stream.get_u64("size"))
             .unwrap_or(0);
         let is_streamed = !stream_path.is_empty() && stream_size > 0;
 
-        let mut bundle_data = None;
-        if inline_data.is_empty()
+        if image_data.is_empty()
             && is_streamed
             && let Some(bundle) = self.bundle
         {
@@ -155,14 +185,12 @@ impl<'a> ObjectRef<'a> {
                 .map_err(|_| Error::Overflow("texture stream offset"))?;
             let size =
                 usize::try_from(stream_size).map_err(|_| Error::Overflow("texture stream size"))?;
-            match bundle.resolve_stream(stream_path, offset, size) {
-                Ok(data) => bundle_data = Some(data),
+            match bundle.resolve_stream_slice(stream_path, offset, size) {
+                Ok(data) => image_data = Cow::Borrowed(data),
+                Err(error) if require_stream && resources.is_none() => return Err(error),
                 Err(error) => warn!(
                     "texture '{}': stream resolution failed: {}",
-                    value
-                        .get("m_Name")
-                        .and_then(|name| name.as_str())
-                        .unwrap_or(""),
+                    value.get_str("m_Name").unwrap_or(""),
                     error
                 ),
             }
@@ -171,24 +199,42 @@ impl<'a> ObjectRef<'a> {
         // resolution precedes platform-blob conversion, while ResourceStore
         // fallback follows it.
         let platform_blob = borrow_optional_bytes(value.get("m_PlatformBlob"))?;
-        let resource_data = if inline_data.is_empty() && bundle_data.is_none() && is_streamed {
-            resources
-                .map(|resources| {
-                    resources.resolve(stream_path.as_bytes(), stream_offset, stream_size)
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        let image_data = if !inline_data.is_empty() {
-            inline_data.as_ref()
-        } else if let Some(data) = bundle_data.as_deref() {
-            data
-        } else if let Some(data) = &resource_data {
-            data.data()
-        } else {
-            &[]
-        };
+        if image_data.is_empty() && stream_size > 0 {
+            if !stream_path.is_empty()
+                && let Some(resources) = resources
+            {
+                let slice =
+                    resources.resolve(stream_path.as_bytes(), stream_offset, stream_size)?;
+                image_data = Cow::Borrowed(slice.data());
+            } else if require_stream {
+                return Err(Error::stream(format!(
+                    "unresolved Texture2D stream {stream_path:?}"
+                )));
+            }
+        }
+        Ok(TextureInput {
+            width: value.get_i32("m_Width").unwrap_or(0),
+            height: value.get_i32("m_Height").unwrap_or(0),
+            format: value.get_i32("m_TextureFormat").unwrap_or(0),
+            image_data,
+            platform_blob,
+        })
+    }
+
+    fn decode_texture_input(
+        &self,
+        input: TextureInput<'_>,
+        flip: bool,
+        limits: Limits,
+        enforce_input_limit: bool,
+    ) -> Result<RgbaImage> {
+        let TextureInput {
+            width,
+            height,
+            format,
+            image_data,
+            platform_blob,
+        } = input;
         if enforce_input_limit && image_data.len() > limits.max_input_size {
             return Err(Error::limit(
                 "Sprite texture data",
@@ -219,7 +265,7 @@ impl<'a> ObjectRef<'a> {
             (width, height, version)
         };
         parse_image_data_with_limits(
-            image_data,
+            &image_data,
             width,
             height,
             TextureFormat::from(format),

@@ -1,4 +1,95 @@
 use super::*;
+use crate::UnityFile;
+
+#[test]
+fn unity_file_streams_the_outer_bundle_without_parsing_its_children() {
+    // A recursive load would fail on this truncated nested bundle.
+    let mut bytes = bundle_bytes(vec![BundleEntry::new(
+        "broken.bundle",
+        0,
+        b"UnityFS\0".to_vec(),
+    )]);
+    bytes.resize(bytes.len() + 64 * 1024, 0);
+    let mut reader = Cursor::new(&bytes);
+    reader.set_position(12);
+    let streamed = UnityFile::from_named_reader("data.unity3d", &mut reader).unwrap();
+    assert!(reader.position() < bytes.len() as u64);
+    assert!(
+        matches!(&streamed, UnityFile::Bundle(bundle) if bundle.extract("broken.bundle") == Some(&b"UnityFS\0"[..]))
+    );
+    let buffered = UnityFile::from_bytes(bytes).unwrap();
+    assert_eq!(streamed.save().unwrap(), buffered.save().unwrap());
+}
+
+#[test]
+fn unity_file_reader_fallback_preserves_detection_and_resources() {
+    let serialized = minimal_v22();
+    for (name, bytes, kind) in [
+        ("main.assets", serialized.clone(), FileKind::Serialized),
+        ("main.resS", serialized.clone(), FileKind::Resource),
+        ("raw", b"abc".to_vec(), FileKind::Resource),
+        (
+            "web",
+            web_bytes("main.assets", serialized.clone(), WebCompression::Gzip),
+            FileKind::Web,
+        ),
+        (
+            "other.gz",
+            b"\x1f\x8bnot a web container".to_vec(),
+            FileKind::Resource,
+        ),
+        (
+            "archive.zip",
+            zip_bytes(&[("main.assets", &serialized)]),
+            FileKind::Zip,
+        ),
+    ] {
+        let mut reader = Cursor::new(&bytes);
+        reader.seek(SeekFrom::End(0)).unwrap();
+        let streamed = UnityFile::from_named_reader(name, reader).unwrap();
+        assert_eq!(streamed.kind(), kind);
+        let buffered = UnityFile::from_named_bytes(name, bytes).unwrap();
+        assert_eq!(streamed.save().unwrap(), buffered.save().unwrap());
+    }
+
+    let malformed = b"UnityFS\0\0\0\0\x08truncated";
+    let expected = UnityFile::from_bytes(malformed.to_vec()).unwrap_err();
+    let actual = UnityFile::from_reader(Cursor::new(malformed)).unwrap_err();
+    assert_eq!(actual.to_string(), expected.to_string());
+}
+
+#[test]
+fn unity_file_reader_applies_limits_to_both_streamed_and_buffered_files() {
+    let limits = Limits {
+        max_input_size: 32,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        UnityFile::from_reader_with_limits(Cursor::new([0; 33]), limits),
+        Err(Error::LimitExceeded { .. })
+    ));
+    let name_limits = Limits {
+        max_string_size: 4,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        UnityFile::from_named_reader_with_limits("long.name", Cursor::new([]), name_limits),
+        Err(Error::LimitExceeded { .. })
+    ));
+    let limits = Limits {
+        max_bundle_entries: 0,
+        max_archive_entries: 0,
+        ..Limits::default()
+    };
+    let bundle = bundle_bytes(vec![BundleEntry::new("payload", 0, vec![1])]);
+    let zip = zip_bytes(&[("main.assets", &minimal_v22())]);
+    for bytes in [bundle, zip] {
+        assert!(matches!(
+            UnityFile::from_reader_with_limits(Cursor::new(bytes), limits),
+            Err(Error::LimitExceeded { .. })
+        ));
+    }
+}
 
 #[test]
 fn named_reader_streams_unityfs_without_buffering_the_trailing_data() {

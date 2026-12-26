@@ -66,6 +66,7 @@ use detection::{
 };
 
 use host_index::{DependencyCandidate, DependencyCandidateMatch, DependencyFileIndex};
+pub(crate) use loading::ReaderInput;
 pub use model::{
     DEFAULT_WRITABLE_CAB_NAME, DependencyLoadReport, EnvironmentEntry, EnvironmentFile, FileKind,
     LoadedDependency, ResourceFile, SourceRefreshReport, UnresolvedDependency, WritableCab,

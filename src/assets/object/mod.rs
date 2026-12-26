@@ -30,9 +30,9 @@ mod texture;
 pub(crate) use mono_behaviour::is_base_monobehaviour_tree;
 pub use scene::{AnimatorData, TransformData};
 pub(crate) use scene::{component_pointer, component_records};
-pub use texture::Texture2DData;
 #[cfg(test)]
 use texture::borrow_optional_bytes;
+pub use texture::{DecodedTexture2D, Texture2DData};
 
 pub struct ObjectRef<'a> {
     pub info: &'a ObjectInfo,

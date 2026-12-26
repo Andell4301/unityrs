@@ -101,9 +101,17 @@ impl SerializedFile {
 
     /// Iterates lazy handles in object-table order.
     pub fn object_refs(&self) -> impl ExactSizeIterator<Item = ObjectRef<'_>> + '_ {
+        self.object_refs_in(None)
+    }
+
+    /// Iterates objects with an optional containing bundle for streamed resources.
+    pub fn object_refs_in<'a>(
+        &'a self,
+        bundle: Option<&'a crate::UnityBundle>,
+    ) -> impl ExactSizeIterator<Item = ObjectRef<'a>> + 'a {
         self.objects
             .iter()
-            .map(|object| ObjectRef::new(object, self, None))
+            .map(move |object| ObjectRef::new(object, self, bundle))
     }
 
     /// Deserializes an object using its stored or built-in TypeTree.

@@ -12,7 +12,7 @@ const VERSION: &str = "2022.3.62f2";
 
 // A stripped v17 file with one object per type and path IDs starting at 1.
 // Write payloads through the real version-specific class database.
-fn scene_file(version: &str, classes: &[ClassIDType]) -> Result<SerializedFile> {
+pub(super) fn scene_file(version: &str, classes: &[ClassIDType]) -> Result<SerializedFile> {
     let mut file = Writer::new(ByteOrder::Little);
     file.write_zeros(20)?;
     file.write_cstring(version)?;

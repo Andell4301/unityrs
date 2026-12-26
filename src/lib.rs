@@ -29,7 +29,9 @@ pub use schema::{common_strings, enums, tpk, typetree, typetree_generator, value
 
 pub use audio::{AudioClip, AudioDecoder, AudioSample, Fsb5Decoder, StreamedResource};
 pub use audio_fmod::{CompositeAudioDecoder, PythonFmodDecoder};
-pub use bundle::{BundlePacker, BundlePackerFlags, UnityBundle};
+pub use bundle::{
+    BundlePacker, BundlePackerFlags, PlatformRewrite, PlatformRewriteReport, UnityBundle,
+};
 pub use compression::{
     BundleCompressionCodec, Compression, CompressionCodecRegistry, compress_block_with_codecs,
     compression_chunk_size_with_codecs, decompress_block_with_codecs,
@@ -50,8 +52,8 @@ pub use error::{Error, Result};
 pub use extractor::{
     AssetFilter, AssetFilterContext, AudioOutputNaming, ExportedAsset, ExtractOptions,
     ExtractionCollisionPolicy, ExtractionFailure, ExtractionReport, WrittenExtractionReport,
-    extract_assets, extract_assets_to_directory, extract_assets_to_directory_with_filter,
-    extract_assets_with_filter, write_extracted_assets,
+    checked_export_path, extract_assets, extract_assets_to_directory,
+    extract_assets_to_directory_with_filter, extract_assets_with_filter, write_extracted_assets,
 };
 pub use filesystem::{AssetFileSystem, LocalFileSystem, MemoryFileSystem};
 pub use limits::Limits;
@@ -63,8 +65,8 @@ pub use mesh::{
     export_mesh_obj, parse_mesh,
 };
 pub use object::{
-    AnimatorData, FontData, GameObjectData, MonoBehaviourData, ObjectRef, TextAssetData,
-    Texture2DData, TransformData,
+    AnimatorData, DecodedTexture2D, FontData, GameObjectData, MonoBehaviourData, ObjectRef,
+    TextAssetData, Texture2DData, TransformData,
 };
 pub use packed::PackedBitVector;
 pub use reference::{ExternalResolver, PPtr, ResolvedObject};

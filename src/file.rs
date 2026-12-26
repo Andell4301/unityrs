@@ -2,8 +2,10 @@
 
 use crate::{
     AssetBundleKey, CompressionCodecRegistry, Environment, Error, FileKind, Limits, Result,
-    SerializedFile, UnityBundle, WebFile, detect_file_kind,
+    SerializedFile, UnityBundle, WebFile, detect_file_kind, environment::ReaderInput,
+    limits::copy_bytes,
 };
+use std::io::{Read, Seek};
 
 /// Parsed Unity data or a supported enclosing archive.
 #[derive(Debug, Clone)]
@@ -70,6 +72,38 @@ impl UnityFile {
         Self::from_named_bytes_with_key_and_codecs(name, data, key, codecs)
     }
 
+    /// Reads one file from byte zero of a seekable stream.
+    ///
+    /// Ordinary UnityFS bundles are decoded block by block. Their entries
+    /// remain unparsed, just as with [`Self::from_bytes`]. Other formats use a
+    /// bounded input buffer. The reader is not retained or restored.
+    pub fn from_reader(reader: impl Read + Seek) -> Result<Self> {
+        Self::from_reader_with_limits(reader, Limits::default())
+    }
+
+    /// Reads a seekable stream with custom resource limits.
+    pub fn from_reader_with_limits(reader: impl Read + Seek, limits: Limits) -> Result<Self> {
+        Self::from_named_reader_with_limits("memory", reader, limits)
+    }
+
+    /// Reads a seekable stream using a filename hint for resource detection.
+    pub fn from_named_reader(name: impl AsRef<str>, reader: impl Read + Seek) -> Result<Self> {
+        Self::from_named_reader_with_limits(name, reader, Limits::default())
+    }
+
+    /// Combines [`Self::from_named_reader`] with custom resource limits.
+    pub fn from_named_reader_with_limits(
+        name: impl AsRef<str>,
+        reader: impl Read + Seek,
+        limits: Limits,
+    ) -> Result<Self> {
+        let name = name.as_ref();
+        match ReaderInput::read(name, reader, limits)? {
+            ReaderInput::Bundle { bundle, .. } => Ok(Self::Bundle(bundle)),
+            ReaderInput::Buffered(data) => Self::parse_named_bytes(name, data, limits),
+        }
+    }
+
     /// Detects and parses owned bytes.
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
         Self::from_named_bytes("memory", data)
@@ -100,14 +134,26 @@ impl UnityFile {
     /// Uses a filename hint to distinguish resources from asset files with
     /// metadata-like prefixes.
     pub fn from_named_bytes(name: &str, data: Vec<u8>) -> Result<Self> {
+        Self::parse_named_bytes(name, data, Limits::default())
+    }
+
+    fn parse_named_bytes(name: &str, data: Vec<u8>, limits: Limits) -> Result<Self> {
         match detect_file_kind(&data, Some(name)) {
-            FileKind::Bundle => Ok(Self::Bundle(UnityBundle::from_bytes(data)?)),
-            FileKind::Serialized => Ok(Self::Serialized(SerializedFile::from_bytes(data)?)),
-            FileKind::Web => match WebFile::from_bytes(data.clone()) {
-                Ok(web) => Ok(Self::Web(web)),
-                Err(_) => Ok(Self::Resource(data)),
-            },
-            FileKind::Zip => Ok(Self::Archive(Environment::from_named_bytes(name, data)?)),
+            FileKind::Bundle => Ok(Self::Bundle(UnityBundle::from_bytes_with_limits(
+                data, limits,
+            )?)),
+            FileKind::Serialized => Ok(Self::Serialized(SerializedFile::from_bytes_with_limits(
+                data, limits,
+            )?)),
+            FileKind::Web => {
+                match WebFile::from_bytes_with_limits(copy_bytes(&data, "WebFile probe")?, limits) {
+                    Ok(web) => Ok(Self::Web(web)),
+                    Err(_) => Ok(Self::Resource(data)),
+                }
+            }
+            FileKind::Zip => Ok(Self::Archive(Environment::from_named_bytes_with_limits(
+                name, data, limits,
+            )?)),
             FileKind::Resource => Ok(Self::Resource(data)),
         }
     }

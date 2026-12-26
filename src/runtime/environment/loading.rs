@@ -16,57 +16,95 @@ pub(super) fn dependency_search_directory(path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+// Keep the streamed bundle on the stack, like SeekableBundleParse. The caller
+// decides whether to parse the children or keep the top-level bundle intact.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ReaderInput {
+    Bundle {
+        bundle: crate::UnityBundle,
+        physical_size: usize,
+    },
+    Buffered(Vec<u8>),
+}
+
+impl ReaderInput {
+    pub(crate) fn read(name: &str, reader: impl Read + Seek, limits: Limits) -> Result<Self> {
+        Self::read_inner(name, reader, limits, None)
+    }
+
+    fn read_inner(
+        name: &str,
+        mut reader: impl Read + Seek,
+        limits: Limits,
+        budget: Option<&LoadBudget<'_>>,
+    ) -> Result<Self> {
+        let length = usize::try_from(reader.seek(SeekFrom::End(0))?)
+            .map_err(|_| Error::Overflow("file size"))?;
+        if length > limits.max_input_size {
+            return Err(Error::limit(
+                "environment input file size",
+                length,
+                limits.max_input_size,
+            ));
+        }
+        if name.len() > limits.max_string_size {
+            return Err(Error::limit(
+                "environment file name length",
+                name.len(),
+                limits.max_string_size,
+            ));
+        }
+        let mut maximum = limits.max_input_size;
+        if let Some(budget) = budget {
+            budget.ensure_can_charge(length, 0)?;
+            maximum = maximum.min(budget.remaining_bytes());
+        }
+        if length >= 8 && budget.is_none_or(|budget| budget.asset_bundle_key.is_none()) {
+            let codecs = budget.and_then(|budget| budget.compression_codecs);
+            match parse_seekable_unityfs(
+                &mut reader,
+                limits,
+                codecs.unwrap_or(&CompressionCodecRegistry::default()),
+            ) {
+                Ok(SeekableBundleParse::Parsed {
+                    bundle,
+                    physical_size,
+                }) => {
+                    return Ok(Self::Bundle {
+                        bundle,
+                        physical_size,
+                    });
+                }
+                // Retry malformed headers through the buffered parser for
+                // consistent diagnostics. Never retry failed allocations.
+                Err(error @ Error::Allocation { .. }) => return Err(error),
+                Err(Error::Io(error)) if error.kind() != std::io::ErrorKind::UnexpectedEof => {
+                    return Err(error.into());
+                }
+                Ok(SeekableBundleParse::BufferedFallback) | Err(_) => {}
+            }
+        }
+        reader.rewind()?;
+        read_bounded(reader, length, maximum).map(Self::Buffered)
+    }
+}
+
 fn parse_reader(
     name: String,
-    mut reader: impl Read + Seek,
+    reader: impl Read + Seek,
     budget: &mut LoadBudget<'_>,
 ) -> Result<EnvironmentEntry> {
-    let length = usize::try_from(reader.seek(SeekFrom::End(0))?)
-        .map_err(|_| Error::Overflow("file size"))?;
-    if length > budget.limits.max_input_size {
-        return Err(Error::limit(
-            "environment input file size",
-            length,
-            budget.limits.max_input_size,
-        ));
-    }
-    if name.len() > budget.limits.max_string_size {
-        return Err(Error::limit(
-            "environment file name length",
-            name.len(),
-            budget.limits.max_string_size,
-        ));
-    }
-    budget.ensure_can_charge(length, 0)?;
-    if length >= 8 && budget.asset_bundle_key.is_none() {
-        match parse_seekable_unityfs(
-            &mut reader,
-            budget.limits,
-            budget
-                .compression_codecs
-                .unwrap_or(&CompressionCodecRegistry::default()),
-        ) {
-            Ok(SeekableBundleParse::Parsed {
-                bundle,
-                physical_size,
-            }) => {
-                budget.charge(physical_size, 0)?;
-                let file = parse_bundle_environment_file(bundle, physical_size, 0, budget)?;
-                return Ok(EnvironmentEntry { name, file });
-            }
-            // Retry malformed headers through the buffered parser for
-            // consistent diagnostics. Never retry failed allocations.
-            Err(error @ Error::Allocation { .. }) => return Err(error),
-            Err(Error::Io(error)) if error.kind() != std::io::ErrorKind::UnexpectedEof => {
-                return Err(error.into());
-            }
-            Ok(SeekableBundleParse::BufferedFallback) | Err(_) => {}
+    match ReaderInput::read_inner(&name, reader, budget.limits, Some(budget))? {
+        ReaderInput::Bundle {
+            bundle,
+            physical_size,
+        } => {
+            budget.charge(physical_size, 0)?;
+            let file = parse_bundle_environment_file(bundle, physical_size, 0, budget)?;
+            Ok(EnvironmentEntry { name, file })
         }
+        ReaderInput::Buffered(data) => parse_entry(name, data, 0, budget),
     }
-    reader.rewind()?;
-    let maximum = budget.limits.max_input_size.min(budget.remaining_bytes());
-    let data = read_bounded(reader, length, maximum)?;
-    parse_entry(name, data, 0, budget)
 }
 
 impl Environment {

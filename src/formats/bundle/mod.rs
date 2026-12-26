@@ -279,6 +279,8 @@ pub struct UnityBundle {
 }
 
 mod api;
+mod assets;
+pub use assets::{PlatformRewrite, PlatformRewriteReport};
 mod read;
 use read::parse_bundle;
 mod seek;

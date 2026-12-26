@@ -44,6 +44,7 @@ pub use model::{
     ExtractionCollisionPolicy, ExtractionFailure, ExtractionReport, WrittenExtractionReport,
 };
 use model::{ExtractionResources, MAX_REUSABLE_OUTPUTS, ObjectExport, ObjectIdentity};
+pub use paths::checked_export_path;
 use paths::{
     allocate_output_path, container_path, game_object_output_directory, normalize_relative_path,
     with_default_extension, with_replaced_extension,

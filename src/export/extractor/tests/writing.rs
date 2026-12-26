@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn public_export_paths_check_both_separator_styles_before_removing_directories() {
+    assert_eq!(
+        checked_export_path(r"Assets\UI/./名前.png", 1).unwrap(),
+        Path::new("UI/名前.png")
+    );
+    for path in [
+        "",
+        ".",
+        "/a/b",
+        r"\root",
+        r"\\server\share",
+        r"C:\dir\file",
+        "a/../b",
+        r"..\b",
+        "a/./..",
+        "a\0b",
+        "dir/file:stream",
+    ] {
+        assert!(checked_export_path(path, 0).is_err(), "{path:?}");
+    }
+    assert!(checked_export_path("a/../b", 2).is_err());
+    assert!(checked_export_path("Assets/ui", 2).is_err());
+}
+
+#[test]
 fn paths_reject_parent_absolute_and_empty_components() {
     assert!(normalize_relative_path(Path::new("safe/file.txt")).is_ok());
     assert!(normalize_relative_path(Path::new("../escape")).is_err());

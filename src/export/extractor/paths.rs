@@ -2,6 +2,34 @@
 
 use super::{Component, Error, ExtractionCollisionPolicy, HashSet, Path, PathBuf, Result};
 
+/// Checks a Unity asset name or container path before joining it to an output directory.
+///
+/// Both slash styles separate components. Absolute paths, parent components,
+/// colons (including drive letters), NULs and empty results are rejected.
+/// Leading directories are discarded only after checking the entire path.
+/// Pass zero to preserve the hierarchy.
+///
+/// This check is lexical. It cannot detect symlinks in the destination tree.
+///
+/// ```
+/// use std::path::Path;
+/// use unityrs::checked_export_path;
+///
+/// let path = checked_export_path("Assets/UI/button.png", 1)?;
+/// assert_eq!(path, Path::new("UI/button.png"));
+/// assert!(checked_export_path("../escape.png", 1).is_err());
+/// # Ok::<(), unityrs::Error>(())
+/// ```
+pub fn checked_export_path(path: &str, ignored_directories: usize) -> Result<PathBuf> {
+    if path.contains([':', '\0']) {
+        return Err(Error::InvalidPath(PathBuf::from(path)));
+    }
+    if path.contains('\\') {
+        return container_path(&path.replace('\\', "/"), ignored_directories);
+    }
+    container_path(path, ignored_directories)
+}
+
 pub(super) fn container_path(path: &str, ignored_directories: usize) -> Result<PathBuf> {
     let mut output = PathBuf::new();
     let mut component_count = 0usize;

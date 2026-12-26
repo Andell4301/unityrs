@@ -19,7 +19,7 @@ fn lookup_object(path_id: i64) -> ObjectInfo {
     }
 }
 
-fn minimal_v22() -> Vec<u8> {
+pub(crate) fn minimal_v22() -> Vec<u8> {
     let mut metadata = Writer::new(ByteOrder::Little);
     metadata.write_cstring("2022.3.62f2").unwrap();
     metadata.write_i32(13).unwrap();
@@ -49,7 +49,7 @@ fn minimal_v22() -> Vec<u8> {
     file.into_inner()
 }
 
-fn minimal_v22_with_object(class_id: i32) -> Vec<u8> {
+pub(crate) fn minimal_v22_with_object(class_id: i32) -> Vec<u8> {
     let mut file = SerializedFile::from_bytes(minimal_v22()).unwrap();
     file.types.push(SerializedType {
         class_id,

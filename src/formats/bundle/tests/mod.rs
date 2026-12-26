@@ -555,6 +555,8 @@ fn synthetic_encrypted_bundle(
     output
 }
 
+mod assets;
+
 mod streaming;
 
 mod codecs;
