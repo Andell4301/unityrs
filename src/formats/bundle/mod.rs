@@ -85,9 +85,8 @@ pub enum BundlePacker {
     /// LZ4 blocks with the block info stored at the end of the archive:
     /// archive flags `0x40 | 0x80 | 2` = 194, block flags `2`.
     Lz4,
-    /// LZ4HC-compatible blocks with the block info at the end: archive
+    /// LZ4 high compression (level 9) with the block info at the end: archive
     /// flags `0x40 | 0x80 | 3` = 195, block flags `3`.
-    /// Uses the existing LZ4 encoder; codec 3 is wire-compatible with codec 2.
     Lz4Hc,
     /// LZMA blocks with the block info in the header: archive flags
     /// `0x40 | 1` = 65, block flags `1`.
@@ -271,6 +270,7 @@ pub struct UnityBundle {
     pub blocks: Vec<BlockInfo>,
     pub entries: Vec<BundleEntry>,
     pub format: BundleFormat,
+    pub(crate) header_changed: bool,
     limits: Limits,
     compression_codecs: CompressionCodecRegistry,
     original_signature_bytes: Option<Vec<u8>>,

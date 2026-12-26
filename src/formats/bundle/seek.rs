@@ -376,6 +376,7 @@ pub(crate) fn parse_seekable_unityfs<R: Read + Seek>(
             },
             limits,
             compression_codecs: codecs.clone(),
+            header_changed: false,
             original_signature_bytes,
             original_unity_version_bytes: original_version_player_bytes,
             original_unity_revision_bytes: original_version_engine_bytes,

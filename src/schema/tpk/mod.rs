@@ -26,7 +26,7 @@ static TPK_DB: Lazy<std::result::Result<TypeTreeDatabase, String>> =
     Lazy::new(|| TypeTreeDatabase::from_tpk(EMBEDDED_TPK).map_err(|e| e.to_string()));
 
 /// A parsed TPK type-tree database.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct TypeTreeDatabase {
     classes: Vec<TpkClassInformation>,
     class_indices: HashMap<i32, usize>,

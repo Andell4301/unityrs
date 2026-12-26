@@ -74,6 +74,20 @@ fn parses_and_rebuilds_gzip_tuanjie_webdata() {
 }
 
 #[test]
+fn gzip_members_share_one_output_limit() {
+    let raw = raw_fixture("UnityWebData1.0", &[("example.resS", &[8; 512])]);
+    let (first, second) = raw.split_at(128);
+    let mut compressed = compress_gzip(first).unwrap();
+    compressed.extend(compress_gzip(second).unwrap());
+    let web = WebFile::from_bytes(compressed.clone()).unwrap();
+    assert_eq!(web.extract("example.resS"), Some([8; 512].as_slice()));
+    assert!(matches!(
+        decompress_gzip(&compressed, raw.len() - 1),
+        Err(Error::LimitExceeded { .. })
+    ));
+}
+
+#[test]
 fn parses_and_rebuilds_brotli_webdata_without_magic_marker() {
     let raw = raw_fixture(
         "UnityWebData1.0",

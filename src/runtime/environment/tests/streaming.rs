@@ -1,6 +1,99 @@
 use super::*;
 
 #[test]
+fn named_reader_streams_unityfs_without_buffering_the_trailing_data() {
+    let mut bytes = bundle_bytes(vec![BundleEntry::new("CAB-main", 4, scalar_object(1))]);
+    // The bundle declares its own end. Additional bytes need not be fetched.
+    bytes.resize(bytes.len() + 64 * 1024, 0);
+    let mut reader = Cursor::new(&bytes);
+    reader.set_position(12);
+    let streamed = Environment::from_named_reader("test.bundle", &mut reader).unwrap();
+    assert!(reader.position() < bytes.len() as u64);
+    let buffered = Environment::from_named_bytes("test.bundle", bytes).unwrap();
+    assert_eq!(streamed.entries[0].name, "test.bundle");
+    assert_eq!(streamed.loaded_nodes(), buffered.loaded_nodes());
+    assert_eq!(streamed.loaded_bytes(), buffered.loaded_bytes());
+    assert_eq!(streamed.save().unwrap(), buffered.save().unwrap());
+}
+
+#[test]
+fn reader_fallback_rewinds_before_loading_other_formats() {
+    let root = minimal_v22();
+    let mut archive = Cursor::new(zip_bytes(&[("main.assets", &root)]));
+    archive.seek(SeekFrom::End(0)).unwrap();
+    let mut environment = Environment::from_reader(archive).unwrap();
+    assert!(environment.find_serialized("main.assets").is_some());
+    environment
+        .add_reader("main.resS", Cursor::new(b"abc"))
+        .unwrap();
+    assert_eq!(
+        environment.resource_slice("main.resS", 1, 2).unwrap(),
+        b"bc"
+    );
+
+    let mut keyed = Environment::with_key(Limits::default(), [0; 16].into());
+    keyed.add_reader("main.assets", Cursor::new(root)).unwrap();
+    assert!(keyed.find_serialized("main.assets").is_some());
+}
+
+#[test]
+fn reader_limits_and_failed_fallback_preserve_the_previous_budget() {
+    let limits = Limits {
+        max_input_size: 32,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        Environment::from_reader_with_limits(Cursor::new([0; 33]), limits),
+        Err(Error::LimitExceeded { .. })
+    ));
+    let mut environment = Environment::with_limits(limits);
+    environment
+        .add_reader("first.resS", Cursor::new([0; 32]))
+        .unwrap();
+    assert!(
+        environment
+            .add_reader("bad", Cursor::new(b"UnityFS\0"))
+            .is_err()
+    );
+    assert_eq!(environment.loaded_bytes(), 32);
+    assert_eq!(environment.loaded_nodes(), 1);
+    assert_eq!(environment.entries.len(), 1);
+}
+
+#[test]
+fn fallback_limits_the_actual_bytes_even_if_the_stream_grows() {
+    // Simulate content appearing after the size check and before the read.
+    struct GrowingReader(Cursor<Vec<u8>>);
+
+    impl Seek for GrowingReader {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            let offset = self.0.seek(position)?;
+            if position == SeekFrom::End(0) {
+                self.0.get_mut().resize(128, 1);
+            }
+            Ok(offset)
+        }
+    }
+
+    impl Read for GrowingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    let mut reader = GrowingReader(Cursor::new(Vec::new()));
+    let limits = Limits {
+        max_input_size: 16,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        Environment::from_reader_with_limits(&mut reader, limits),
+        Err(Error::LimitExceeded { .. })
+    ));
+    assert_eq!(reader.0.position(), 17);
+}
+
+#[test]
 fn direct_host_unityfs_load_preserves_lzma_bundle_children() {
     let directory = TestDirectory::new("seekable-lzma");
     let path = directory.path().join("streamed.bundle");

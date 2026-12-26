@@ -1,5 +1,6 @@
 //! SpriteAtlas lookup and texture pointer resolution.
 
+use super::cache::TextureKey;
 use super::*;
 
 pub(super) fn resolve_sprite_atlas<'a>(
@@ -108,68 +109,74 @@ pub fn find_sprite_atlas_render_data<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn decode_and_render<'a>(
-    sprite: &Value,
-    render_data: &Value,
-    render_data_source: &'a SerializedFile,
-    sprite_source: &'a SerializedFile,
-    resolver: Option<&'a dyn ExternalResolver>,
-    resources: Option<&ResourceStore>,
-    limits: Limits,
-) -> Result<RgbaImage> {
-    let texture_pointer = PPtr::from_value(required_field(render_data, "texture")?)?;
-    if texture_pointer.is_null() {
-        return Err(Error::parse("SpriteRenderData texture pointer is null"));
-    }
-    let texture = decode_texture_pointer(
-        texture_pointer,
-        render_data_source,
-        resolver,
-        resources,
-        limits,
-    )?;
-    let alpha_texture = match render_data.get("alphaTexture") {
-        Some(value) if !matches!(value, Value::Null) => {
-            let pointer = PPtr::from_value(value)?;
-            if pointer.is_null() {
-                None
-            } else {
-                Some(decode_texture_pointer(
-                    pointer,
-                    render_data_source,
-                    resolver,
-                    resources,
-                    limits,
-                )?)
-            }
+impl SpriteTextureCache {
+    pub(crate) fn extract<'a>(
+        &mut self,
+        sprite: &Value,
+        source: &'a SerializedFile,
+        resolver: Option<&'a dyn ExternalResolver>,
+        resources: Option<&ResourceStore>,
+        limits: Limits,
+    ) -> Result<RgbaImage> {
+        ensure_object(sprite, "Sprite")?;
+        let atlas = resolve_sprite_atlas(sprite, source, resolver, limits)?;
+        let (render_data, texture_source) = if let Some(atlas) = &atlas {
+            let key = required_field(sprite, "m_RenderDataKey")?;
+            (
+                find_sprite_atlas_render_data(&atlas.value, key, limits)?,
+                atlas.file,
+            )
+        } else {
+            (required_field(sprite, "m_RD")?, source)
+        };
+        let color = PPtr::from_value(required_field(render_data, "texture")?)?;
+        if color.is_null() {
+            return Err(Error::parse("SpriteRenderData texture pointer is null"));
         }
-        _ => None,
-    };
-    let version = sprite_source.parsed_unity_version.as_ref().ok_or_else(|| {
-        Error::parse(format!(
-            "Sprite source has no parseable Unity version: {:?}",
-            sprite_source.unity_version.to_string_lossy()
-        ))
-    })?;
-    render_sprite_image(
-        sprite,
-        render_data,
-        &texture,
-        alpha_texture.as_ref(),
-        version,
-        sprite_source.byte_order,
-        limits,
-    )
+        let color = resolve_texture_pointer(color, texture_source, resolver)?;
+        let alpha = render_data
+            .get("alphaTexture")
+            .filter(|value| !matches!(value, Value::Null))
+            .map(PPtr::from_value)
+            .transpose()?
+            .filter(|pointer| !pointer.is_null())
+            .map(|pointer| resolve_texture_pointer(pointer, texture_source, resolver))
+            .transpose()?;
+        let version = source.parsed_unity_version.as_ref().ok_or_else(|| {
+            Error::parse(format!(
+                "Sprite source has no parseable Unity version: {:?}",
+                source.unity_version.to_string_lossy()
+            ))
+        })?;
+        let texture = self.get_or_decode(TextureKey::new(color, alpha, limits), || {
+            let decode = |object: ResolvedObject<'_>| {
+                object
+                    .object_ref()
+                    .decode_texture2d_with_limits(resources, false, limits)
+            };
+            let mut texture = decode(color)?;
+            if let Some(alpha) = alpha {
+                pixels::apply_alpha_texture(&mut texture, &decode(alpha)?, limits)?;
+            }
+            Ok(texture)
+        })?;
+        render_sprite_image(
+            sprite,
+            render_data,
+            &texture,
+            None,
+            version,
+            source.byte_order,
+            limits,
+        )
+    }
 }
 
-fn decode_texture_pointer<'a>(
+fn resolve_texture_pointer<'a>(
     pointer: PPtr,
     source: &'a SerializedFile,
     resolver: Option<&'a dyn ExternalResolver>,
-    resources: Option<&ResourceStore>,
-    limits: Limits,
-) -> Result<RgbaImage> {
+) -> Result<ResolvedObject<'a>> {
     let resolved = resolve_pointer(pointer, source, resolver)?;
     if resolved.info.class_id != ClassIDType::TEXTURE2_D.value() {
         return Err(Error::parse(format!(
@@ -178,8 +185,7 @@ fn decode_texture_pointer<'a>(
             ClassIDType::TEXTURE2_D.value()
         )));
     }
-    let object = resolved.object_ref();
-    object.decode_texture2d_with_limits(resources, false, limits)
+    Ok(resolved)
 }
 
 fn resolve_pointer<'a>(

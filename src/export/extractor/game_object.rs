@@ -2,9 +2,9 @@
 
 use super::{
     AssetDirectoryWriter, AssetFilter, AudioDecoder, ClassIDType, DynamicObject, Environment,
-    Error, ExtractOptions, ExtractionReport, FileIdentifier, HashSet, PPtr, PathBuf,
-    ResolvedObject, Result, SerializedFile, asset_filter_includes, export_resolved,
-    is_exportable_class, object_export_name, object_identity, record_failure,
+    Error, ExtractOptions, ExtractionReport, ExtractionResources, FileIdentifier, HashSet, PPtr,
+    Path, PathBuf, ResolvedObject, Result, SerializedFile, asset_filter_includes, export_resolved,
+    image_destination, is_exportable_class, object_export_name, object_identity, record_failure,
     with_default_extension,
 };
 
@@ -15,7 +15,7 @@ pub(super) fn export_game_object_graph<'a>(
     root: ResolvedObject<'a>,
     output_directory: PathBuf,
     options: ExtractOptions,
-    resources: &crate::resource::ResourceStore,
+    resources: &mut ExtractionResources,
     audio_decoder: Option<&dyn AudioDecoder>,
     filter: Option<&dyn AssetFilter>,
     report: &mut ExtractionReport,
@@ -190,10 +190,17 @@ pub(super) fn points_to_unavailable_builtin(pointer: PPtr, externals: &[FileIden
         .is_some_and(|external| is_unity_builtin_resource(external.path.as_bytes()))
 }
 
-pub(super) fn reusable_output_path(class_id: i32, suggested: PathBuf) -> Option<PathBuf> {
+pub(super) fn reusable_output_path(
+    class_id: i32,
+    suggested: PathBuf,
+    previous: &Path,
+) -> Option<PathBuf> {
     let class_id = ClassIDType(class_id);
     if class_id == ClassIDType::TEXTURE2_D || class_id == ClassIDType::SPRITE {
-        Some(with_default_extension(suggested, "png"))
+        // A GameObject child and its direct container entry may request
+        // different formats for the same image. Only copy matching bytes.
+        let (path, format) = image_destination(suggested);
+        (image::ImageFormat::from_path(previous).ok()? == format).then_some(path)
     } else if class_id == ClassIDType::MESH {
         Some(with_default_extension(suggested, "obj"))
     } else {

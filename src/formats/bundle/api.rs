@@ -102,6 +102,7 @@ impl UnityBundle {
             },
             limits: Limits::default(),
             compression_codecs: CompressionCodecRegistry::default(),
+            header_changed: false,
             original_signature_bytes: None,
             original_unity_version_bytes: None,
             original_unity_revision_bytes: None,
@@ -149,6 +150,7 @@ impl UnityBundle {
             format: BundleFormat::Legacy(legacy),
             limits: Limits::default(),
             compression_codecs: CompressionCodecRegistry::default(),
+            header_changed: false,
             original_signature_bytes: None,
             original_unity_version_bytes: None,
             original_unity_revision_bytes: None,
@@ -172,18 +174,21 @@ impl UnityBundle {
 
     /// Sets the signature and drops any preserved raw bytes.
     pub fn set_signature(&mut self, signature: impl Into<String>) {
+        self.header_changed = true;
         self.signature = signature.into();
         self.original_signature_bytes = None;
     }
 
     /// Sets the player version and drops any preserved raw bytes.
     pub fn set_version_player(&mut self, version: impl Into<String>) {
+        self.header_changed = true;
         self.unity_version = version.into();
         self.original_unity_version_bytes = None;
     }
 
     /// Sets the engine version and drops any preserved raw bytes.
     pub fn set_version_engine(&mut self, version: impl Into<String>) {
+        self.header_changed = true;
         self.unity_revision = version.into();
         self.original_unity_revision_bytes = None;
     }
@@ -314,6 +319,7 @@ impl UnityBundle {
         });
         self.archive_flags = flags.archive_flags;
         self.blocks = blocks;
+        self.header_changed = true;
         Ok(())
     }
 

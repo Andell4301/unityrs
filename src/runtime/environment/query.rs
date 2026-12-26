@@ -262,16 +262,7 @@ impl Environment {
         let resource = self
             .find_resource(name)
             .ok_or_else(|| Error::stream(format!("resource {name:?} is not loaded")))?;
-        let start = usize::try_from(offset).map_err(|_| Error::Overflow("resource offset"))?;
-        let end = start
-            .checked_add(size)
-            .ok_or(Error::Overflow("resource range"))?;
-        resource.data().get(start..end).ok_or_else(|| {
-            Error::parse(format!(
-                "resource {name:?} range {start}..{end} exceeds {} bytes",
-                resource.len()
-            ))
-        })
+        resource.slice(name, offset, size)
     }
 
     /// Builds a resource store from all loaded raw resources.
@@ -285,5 +276,20 @@ impl Environment {
             )?;
         }
         Ok(store)
+    }
+}
+
+impl ResourceFile {
+    pub(super) fn slice(&self, name: &str, offset: u64, size: usize) -> Result<&[u8]> {
+        let start = usize::try_from(offset).map_err(|_| Error::Overflow("resource offset"))?;
+        let end = start
+            .checked_add(size)
+            .ok_or(Error::Overflow("resource range"))?;
+        self.data().get(start..end).ok_or_else(|| {
+            Error::parse(format!(
+                "resource {name:?} range {start}..{end} exceeds {} bytes",
+                self.len()
+            ))
+        })
     }
 }

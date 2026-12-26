@@ -3,16 +3,20 @@
 use super::{
     AssetContainer, AssetDirectoryWriter, AssetFilter, AssetFilterContext, AudioDecoder,
     ClassIDType, DynamicObject, Environment, Error, ExportedAsset, ExtractOptions,
-    ExtractionCollisionPolicy, ExtractionFailure, ExtractionReport, HashSet, ObjectExport,
-    ObjectIdentity, PPtr, Path, PathBuf, ResolvedObject, Result, SerializedFile,
-    WrittenExtractionReport, allocate_output_path, container_path, export_game_object_graph,
-    export_object, game_object_output_directory, object_export_name, object_output_can_be_reused,
-    reusable_output_path,
+    ExtractionCollisionPolicy, ExtractionFailure, ExtractionReport, ExtractionResources, HashSet,
+    ObjectExport, ObjectIdentity, PPtr, Path, PathBuf, ResolvedObject, Result, SerializedFile,
+    SpriteTextureCache, WrittenExtractionReport, allocate_output_path, container_path,
+    export_game_object_graph, export_object, game_object_output_directory, object_export_name,
+    object_output_can_be_reused, reusable_output_path,
 };
 
 /// Extracts the supported asset families - GameObject, Sprite, Font,
 /// Mesh, MonoBehaviour, Shader, TextAsset and Texture2D - recording per-object
 /// failures instead of aborting when `continue_on_error` is set.
+///
+/// Sprites and textures use the requested PNG, JPEG, GIF, WebP, BMP, TGA,
+/// TIFF or QOI extension. Other or missing extensions become `.png`. JPEG
+/// discards alpha and GIF quantizes colors and transparency.
 pub fn extract_assets(
     environment: &Environment,
     options: ExtractOptions,
@@ -77,7 +81,10 @@ pub(super) fn extract_assets_internal(
     filter: Option<&dyn AssetFilter>,
     mut writer: Option<&mut AssetDirectoryWriter>,
 ) -> Result<ExtractionReport> {
-    let resources = environment.resource_store()?;
+    let mut resources = ExtractionResources {
+        store: environment.resource_store()?,
+        sprite_textures: SpriteTextureCache::new(environment.limits()),
+    };
     let mut report = ExtractionReport::default();
     let mut used_paths = HashSet::new();
 
@@ -167,7 +174,7 @@ pub(super) fn extract_assets_internal(
                         options.append_path_id,
                     )?,
                     options,
-                    &resources,
+                    &mut resources,
                     audio_decoder,
                     filter,
                     &mut report,
@@ -186,7 +193,7 @@ pub(super) fn extract_assets_internal(
                 resolved,
                 suggested,
                 options,
-                &resources,
+                &mut resources,
                 audio_decoder,
                 filter,
                 &mut report,
@@ -244,7 +251,7 @@ pub(super) fn extract_assets_internal(
                         options.append_path_id,
                     )?,
                     options,
-                    &resources,
+                    &mut resources,
                     audio_decoder,
                     filter,
                     &mut report,
@@ -260,7 +267,7 @@ pub(super) fn extract_assets_internal(
                 ResolvedObject { file, info },
                 PathBuf::from(name),
                 options,
-                &resources,
+                &mut resources,
                 audio_decoder,
                 filter,
                 &mut report,
@@ -305,7 +312,7 @@ pub(super) fn export_resolved(
     resolved: ResolvedObject<'_>,
     suggested: PathBuf,
     options: ExtractOptions,
-    resources: &crate::resource::ResourceStore,
+    resources: &mut ExtractionResources,
     audio_decoder: Option<&dyn AudioDecoder>,
     filter: Option<&dyn AssetFilter>,
     report: &mut ExtractionReport,
@@ -323,7 +330,11 @@ pub(super) fn export_resolved(
     if reusable {
         let cached = writer.as_deref().and_then(|writer| {
             let written_index = writer.reusable_output(identity)?;
-            let output_path = reusable_output_path(resolved.info.class_id, suggested.clone())?;
+            let output_path = reusable_output_path(
+                resolved.info.class_id,
+                suggested.clone(),
+                writer.written.get(written_index)?,
+            )?;
             Some((written_index, output_path))
         });
         if let Some((written_index, output_path)) = cached

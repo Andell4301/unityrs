@@ -2,7 +2,6 @@
 
 use crate::{Error, Result};
 use flate2::Compression as GzipLevel;
-use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -155,6 +154,7 @@ mod block;
 pub(crate) use block::decompress_block_into;
 pub use block::{compress_block, decompress_block};
 mod lzma;
+pub(crate) use lzma::check_lzma_dictionary_size;
 pub(crate) use lzma::decompress_unity_lzma_reader_into;
 #[cfg(test)]
 use lzma::decompress_unity_lzma_reader_into_named;

@@ -325,6 +325,7 @@ pub(super) fn parse_serialized_source(
         metadata_tail,
         trailing_bytes,
         is_dependency: false,
+        metadata_changed: false,
         source,
         source_range,
         limits,

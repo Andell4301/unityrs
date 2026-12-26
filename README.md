@@ -46,7 +46,9 @@ $ unityrs extract Bundles/characters.bundle out --path-id
 wrote 388 files
 ```
 
-Extraction writes each asset to the path its AssetBundle recorded. `--no-container` names outputs by asset name instead, `--path-id` appends each Unity path ID, `--unknown` exports unrecognised objects as TypeTree JSON, `--strict` stops on the first export error, and `--fmod-python EXE` routes FSB audio through an external decoder. `repack` rewrites a container with `--packer original`, `none`, `lz4`, `lz4hc` or `lzma`. The `lz4hc` preset writes Unity's codec-3 flags using the existing LZ4 encoder; it does not select a higher compression level.
+Extraction writes each asset to the path its AssetBundle recorded. `--no-container` names outputs by asset name instead, `--path-id` appends each Unity path ID, `--unknown` exports unrecognised objects as TypeTree JSON, `--strict` stops on the first export error, and `--fmod-python EXE` routes FSB audio through an external decoder.
+
+`repack` rewrites a container with `--packer original`, `none`, `lz4`, `lz4hc` or `lzma`. For faster compression, choose `lz4`. For higher compression, `lz4hc` uses liblz4 at level 9 and writes Unity's codec-3 flags.
 
 ## Library
 
@@ -75,6 +77,16 @@ fn main() -> Result<()> {
 ```
 
 `object_refs()` yields lazy handles; nothing is decoded until you ask. `peek_name()` reads just the prefix of the object up to `m_Name`, which makes "find the one asset I want" cheap on a bundle holding thousands. `Environment::load` reads only the path you name; `load_eager` also resolves sibling asset files, streamed resources and `.split0`/`.split1` groups from the same directory.
+
+For a seekable stream, use `Environment::from_reader(reader)` or `Environment::from_named_reader(name, reader)`. Both start at byte zero. Use `environment.add_reader(name, reader)` to append another root.
+
+To fetch a single dependency on demand, call `environment.resolve_pptr_from(source_name, pointer, directory)` or `environment.resource_slice_from(name, offset, size, directory)`. Each successful lookup keeps the loaded file in the environment. With a retained `AssetFileSystem`, use `resolve_pptr_from_source` or `resource_slice_from_source` and omit the directory.
+
+### Inspect components and scripts
+
+On a GameObject, `object.component(ClassIDType::TRANSFORM, &environment)?` returns the first component with that exact class ID. For UI objects, request `ClassIDType::RECT_TRANSFORM`. Call `as_transform()` on either to read its local pose, parent and children. Use `as_animator()` for an Animator's avatar and controller. For a standalone file, `component_local` handles local references. To enumerate references in file order, use `component_pointers()`.
+
+For a MonoBehaviour with a stripped script schema, `as_mono_behaviour_head()` reads the built-in fields and `mono_script_identity(&environment)` resolves the script. Pass the result of `generate_mono_behaviour_type_tree(&environment, &generator)?`, when present, to `parse_value_with_type_tree` to decode just that object.
 
 ### Decode a texture
 
@@ -139,6 +151,8 @@ fn main() -> Result<()> {
 
 Use `extract_assets` to get the encoded bytes in memory instead, or `extract_assets_with_filter` to accept or reject objects by metadata before decoding and again once decoded data is available.
 
+Textures and sprites use the suggested file extension when it selects a supported image format. Missing or unsupported extensions default to PNG. JPEG drops alpha and GIF reduces the colour palette. Sprites sharing an atlas reuse decoded pages during extraction, with a cache capped at 16 pages and 64 MiB.
+
 ### Edit and write back
 
 ```rust
@@ -160,7 +174,9 @@ fn main() -> Result<()> {
 }
 ```
 
-Objects re-encode through their own TypeTree, so a write that does not fit the schema fails instead of producing a corrupt file. Unmodified files are written back from their original bytes, and strings that are not valid UTF-8 — which real bundles contain — keep theirs. `Environment::save` rebuilds the whole container tree, nested bundles, web archives and ZIPs included.
+Objects re-encode through their own TypeTree, so a write that does not fit the schema fails. Strings preserve their original bytes even when they contain invalid UTF-8. `Environment::save` rebuilds a single root, including nested bundles, web archives and ZIPs.
+
+For multiple roots, `environment.save_changed()?` returns `(name, bytes)` pairs in load order for roots with tracked edits, including changes to nested objects and resources. Saving leaves the edits in place. Call `SerializedFile::mark_changed()` after editing public metadata directly. For untracked edits such as renaming a ZIP member directly, save the affected root with `entry.save()` or use `environment.save_all()`.
 
 ### Bound the parser
 
@@ -189,8 +205,9 @@ fn main() -> Result<()> {
 | `UnityFS` bundles — stored, LZ4, LZ4HC, LZMA blocks, including v9 block offsets | yes | yes |
 | Legacy `UnityWeb` / `UnityRaw`, pre-v6 streamed levels, v6 block-and-directory | yes | yes |
 | `SerializedFile` (`.assets`, `CAB-*`, `level*`, `globalgamemanagers`), both byte orders, including v23 TypeTree records and v26 shared subtrees | yes | yes |
-| `UnityWebData` / `TuanjieWebData` WebGL archives — raw, gzip, Brotli | yes | yes |
-| ZIP (deflate, deflate64, bzip2, zstd), APKs, directories, split file groups | yes | yes |
+| `UnityWebData` / `TuanjieWebData` WebGL archives | raw, gzip (including multiple members), Brotli | raw, gzip, Brotli |
+| ZIP and APK | stored, deflate, deflate64, bzip2, LZMA, zstd | deflate |
+| Directories and split file groups | yes | individual roots, joined split groups |
 | Unity China (UnityCN) encrypted bundles | with a key | as plain bundles |
 
 Containers nest, and so does the reader: a bundle inside a WebData archive inside a ZIP loads as one `Environment`.
@@ -199,7 +216,7 @@ Split groups can start at `.split0` or `.split1` on disk, inside ZIPs/APKs, or t
 
 | Asset | Export |
 | --- | --- |
-| `Texture2D`, `Sprite` | PNG — atlas crop, packing rotation, tight-mesh masking, alpha merge, final flip |
+| `Texture2D`, `Sprite` | PNG, JPEG, TGA, BMP, TIFF, GIF, WebP, QOI — atlas crop, packing rotation, tight-mesh masking, alpha merge, final flip |
 | `Mesh` | Wavefront OBJ — vertex streams across Unity's format generations, compressed-mesh dequantization |
 | `AudioClip` | WAV for FSB5 PCM and Vorbis; otherwise the raw payload |
 | `Font` | `.ttf` or `.otf`, chosen from the `OTTO` signature |
@@ -257,7 +274,11 @@ $ cargo build --release      # binary at target/release/unityrs
 $ cargo test --all-features
 ```
 
-The one feature, `audio-fsb5`, is on by default and pulls in `fsbex` and `vorbis_rs` for the built-in FSB5 decoder; the crate builds with `--no-default-features`. Compressed-texture encoding and ASTC HDR decoding are selected by target rather than by feature — little-endian x86-64 or AArch64 on Linux, macOS or Windows pulls in the native codec crates, and elsewhere `BuiltinTextureEncoder::is_available()` returns `false` while uncompressed formats still encode. The remaining format support is portable Rust and runs on either endianness.
+Building requires a C compiler for the bundled liblz4 used by the [`lz4`](https://crates.io/crates/lz4) crate for LZ4HC encoding. Regular LZ4 encoding and both LZ4 decoders use `lz4_flex`.
+
+The `audio-fsb5` feature is on by default and pulls in `fsbex` and `vorbis_rs` for the built-in FSB5 decoder. The crate also builds with `--no-default-features`. Compressed-texture encoding and ASTC HDR decoding are selected by target. Little-endian x86-64 or AArch64 on Linux, macOS or Windows pulls in the native codec crates, and elsewhere `BuiltinTextureEncoder::is_available()` returns `false` while uncompressed formats still encode.
+
+To refresh the embedded class database from a source checkout, run `cargo run --example update_tpk` to fetch UnityPy's TPK with curl, or `cargo run --example update_tpk -- path/to/database.tpk` to use a local copy. The tool validates the database and replaces `src/resources/lzma.tpk` atomically only if the schema records differ. Rebuild to embed the new database.
 
 Built on [`texture2ddecoder`](https://crates.io/crates/texture2ddecoder), [`fsbex`](https://crates.io/crates/fsbex), [`vorbis_rs`](https://crates.io/crates/vorbis_rs), [`image`](https://crates.io/crates/image), [`lz4_flex`](https://crates.io/crates/lz4_flex), [`lzma-rs`](https://crates.io/crates/lzma-rs), [`lzma-rust2`](https://crates.io/crates/lzma-rust2), [`flate2`](https://crates.io/crates/flate2), [`brotli`](https://crates.io/crates/brotli) and [`zip`](https://crates.io/crates/zip).
 

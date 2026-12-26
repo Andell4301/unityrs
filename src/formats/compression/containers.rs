@@ -1,11 +1,12 @@
 //! Gzip and Brotli container compression.
 
+use flate2::read::MultiGzDecoder;
 use std::io::Write;
 
-use super::{GzDecoder, GzEncoder, GzipLevel, LimitedWriter, Result, read_limited};
+use super::{GzEncoder, GzipLevel, LimitedWriter, Result, read_limited};
 
 pub fn decompress_gzip(data: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
-    read_limited(GzDecoder::new(data), max_output_size, "gzip output")
+    read_limited(MultiGzDecoder::new(data), max_output_size, "gzip output")
 }
 
 pub fn compress_gzip(data: &[u8]) -> Result<Vec<u8>> {

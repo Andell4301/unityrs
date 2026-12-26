@@ -7,6 +7,7 @@ use crate::value::{Field, UnityString, Value};
 use crate::writer::Writer;
 
 mod formats;
+mod images;
 mod pipeline;
 mod writing;
 
@@ -21,12 +22,28 @@ fn asset(path: &str, data: &[u8]) -> ExportedAsset {
 }
 
 fn minimal_serialized_file() -> SerializedFile {
+    serialized_file_with_objects(&[])
+}
+
+fn serialized_file_with_objects(classes: &[ClassIDType]) -> SerializedFile {
     let mut metadata = Writer::new(ByteOrder::Little);
     metadata.write_cstring("2022.3.62f2").unwrap();
     metadata.write_i32(13).unwrap();
     metadata.write_bool(false).unwrap();
-    metadata.write_i32(0).unwrap();
-    metadata.write_i32(0).unwrap();
+    metadata.write_i32(classes.len() as i32).unwrap();
+    for class in classes {
+        metadata.write_i32(class.value()).unwrap();
+        metadata.write_bool(false).unwrap();
+        metadata.write_i16(-1).unwrap();
+        metadata.write_zeros(16).unwrap();
+    }
+    metadata.write_i32(classes.len() as i32).unwrap();
+    for index in 0..classes.len() {
+        metadata.align(4).unwrap();
+        metadata.write_i64(index as i64 + 1).unwrap();
+        metadata.write_zeros(12).unwrap();
+        metadata.write_i32(index as i32).unwrap();
+    }
     metadata.write_i32(0).unwrap();
     metadata.write_i32(0).unwrap();
     metadata.write_i32(0).unwrap();

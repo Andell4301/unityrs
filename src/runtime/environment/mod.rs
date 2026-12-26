@@ -19,7 +19,7 @@ use crate::object::ObjectRef;
 use crate::reference::{ExternalResolver, PPtr};
 use crate::resource::ResourceStore;
 use crate::serialized::{FileIdentifier, ObjectInfo, SerializedFile};
-use crate::typetree::{CodecOptions, TypeTree, deserialize_with_options};
+use crate::typetree::TypeTree;
 use crate::typetree_generator::{
     GeneratedMonoBehaviourTypeTree, MonoScriptIdentity, TypeTreeGenerationFailure,
     TypeTreeGenerationReport, TypeTreeGenerator,
@@ -45,6 +45,7 @@ mod generation;
 mod host_index;
 mod loading;
 mod model;
+mod on_demand;
 mod parsing;
 mod query;
 mod resolution;

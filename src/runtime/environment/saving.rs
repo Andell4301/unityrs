@@ -4,8 +4,9 @@ use std::io::Write;
 
 use super::{
     Arc, BundleEntry, CompressionCodecRegistry, Cursor, Environment, EnvironmentEntry,
-    EnvironmentFile, Error, Limits, MAX_CONTAINER_DEPTH, Result, SimpleFileOptions, WebFileEntry,
-    ZipWriter, clone_bytes, reserve_vec, safe_archive_name,
+    EnvironmentFile, EnvironmentFiles, Error, Limits, MAX_CONTAINER_DEPTH, Result,
+    SimpleFileOptions, WebFileEntry, ZipWriter, clone_bytes, reserve_vec, safe_archive_name,
+    try_clone_environment_string,
 };
 
 pub(super) fn set_entry_compression_codecs(
@@ -164,6 +165,36 @@ pub(super) fn save_zip_entries(
     Ok(archive.finish()?.into_inner())
 }
 
+impl EnvironmentEntry {
+    /// Whether this entry or a descendant has tracked changes. See
+    /// [`Environment::save_changed`] for the kinds of edits tracked.
+    pub fn is_changed(&self) -> bool {
+        EnvironmentFiles::new(std::slice::from_ref(self)).any(|entry| match &entry.file {
+            EnvironmentFile::Serialized(file) => file.is_changed(),
+            EnvironmentFile::Resource(resource) => resource.is_changed(),
+            EnvironmentFile::Bundle { bundle, entries } => {
+                bundle.header_changed
+                    || bundle.entries.len() != entries.len()
+                    || bundle
+                        .entries
+                        .iter()
+                        .zip(entries)
+                        .any(|(a, b)| a.name != b.name)
+            }
+            EnvironmentFile::Web { web, entries } => {
+                web.header_changed()
+                    || web.entries.len() != entries.len()
+                    || web
+                        .entries
+                        .iter()
+                        .zip(entries)
+                        .any(|(a, b)| a.path != b.name)
+            }
+            EnvironmentFile::Zip { .. } => false,
+        })
+    }
+}
+
 impl Environment {
     /// Serializes each root and keeps its environment name.
     pub fn save_all(&self) -> Result<Vec<(String, Vec<u8>)>> {
@@ -178,10 +209,42 @@ impl Environment {
                 limits.max_archive_entries,
             ));
         }
+        Self::save_roots(self.entries.iter(), limits)
+    }
+
+    /// Serializes only roots with tracked edits, in load order. Tracks object
+    /// replacements, resource writes, writable CAB creation, platform and
+    /// header setters, packer changes, and bundle/WebData child names.
+    ///
+    /// For direct metadata edits, call [`crate::SerializedFile::mark_changed`].
+    /// For untracked changes such as editing ZIP member names directly, save
+    /// the affected [`EnvironmentEntry`] explicitly. Saving does not clear edits.
+    pub fn save_changed(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        self.save_changed_with_limits(self.limits)
+    }
+
+    pub fn save_changed_with_limits(&self, limits: Limits) -> Result<Vec<(String, Vec<u8>)>> {
+        Self::save_roots(
+            self.entries.iter().filter(|entry| entry.is_changed()),
+            limits,
+        )
+    }
+
+    fn save_roots<'a>(
+        entries: impl Iterator<Item = &'a EnvironmentEntry>,
+        limits: Limits,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         let mut saved = Vec::new();
-        reserve_vec(&mut saved, self.entries.len(), "environment saved roots")?;
+        reserve_vec(&mut saved, entries.size_hint().0, "environment saved roots")?;
         let mut total = 0usize;
-        for entry in &self.entries {
+        for entry in entries {
+            if saved.len() >= limits.max_archive_entries {
+                return Err(Error::limit(
+                    "environment output file count",
+                    saved.len().saturating_add(1),
+                    limits.max_archive_entries,
+                ));
+            }
             let data = entry.save_with_limits(limits)?;
             total = total
                 .checked_add(data.len())
@@ -193,7 +256,12 @@ impl Environment {
                     limits.max_decompressed_size,
                 ));
             }
-            saved.push((entry.name.clone(), data));
+            saved.try_reserve(1).map_err(|_| Error::Allocation {
+                kind: "environment saved roots",
+                requested: saved.len().saturating_add(1),
+            })?;
+            let name = try_clone_environment_string(&entry.name, "environment saved root name")?;
+            saved.push((name, data));
         }
         Ok(saved)
     }

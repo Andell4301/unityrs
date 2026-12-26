@@ -1,6 +1,14 @@
 //! Extraction options, filters, reports, and internal output identities.
 
-use super::{DynamicObject, Path, PathBuf, Result, SerializedFile, write_extracted_assets};
+use super::{
+    DynamicObject, Path, PathBuf, ResourceStore, Result, SerializedFile, SpriteTextureCache,
+    write_extracted_assets,
+};
+
+pub(super) struct ExtractionResources {
+    pub(super) store: ResourceStore,
+    pub(super) sprite_textures: SpriteTextureCache,
+}
 
 /// How two extracted assets requesting the same output path are handled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -98,7 +98,7 @@ impl<'a> ObjectRef<'a> {
             value,
             resources,
             flip,
-            Limits::default(),
+            self.file.limits(),
             false,
         )
     }

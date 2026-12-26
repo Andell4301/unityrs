@@ -160,6 +160,7 @@ pub(super) fn parse_legacy(
         }),
         limits,
         compression_codecs: CompressionCodecRegistry::default(),
+        header_changed: false,
         original_signature_bytes: None,
         original_unity_version_bytes: None,
         original_unity_revision_bytes: None,

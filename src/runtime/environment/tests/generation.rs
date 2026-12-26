@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn one_script_can_be_decoded_without_installing_a_generator() -> Result<()> {
+    let (fixture, tree) = v22_with_monobehaviour_and_script();
+    let mut env = Environment::from_named_bytes("scripts.assets", fixture)?;
+    let file = env.find_serialized("scripts.assets").unwrap();
+    let object = file.object_ref(1).unwrap();
+    let head = object.as_mono_behaviour_head()?;
+    assert_eq!(head.get_str("m_Name"), Some("Stats component"));
+    assert!(head.get("health").is_none());
+    assert!(
+        file.object_ref(2)
+            .unwrap()
+            .as_mono_behaviour_head()
+            .is_err()
+    );
+    let identity = object.mono_script_identity(&env)?;
+    assert_eq!(identity.full_name(), "Game.Player.Stats");
+
+    let mut generator = crate::StaticTypeTreeGenerator::new();
+    assert!(
+        object
+            .generate_mono_behaviour_type_tree(&env, &generator)?
+            .is_none()
+    );
+    generator.insert("Assembly-CSharp.dll", "Game.Player.Stats", tree);
+    let generated = object
+        .generate_mono_behaviour_type_tree(&env, &generator)?
+        .unwrap();
+    let decoded = object.parse_value_with_type_tree(&generated, true)?;
+    assert_eq!(decoded.get_i64("health"), Some(42));
+    assert!(object.parse_value().is_err());
+
+    env.populate_monobehaviour_type_trees(&generator)?;
+    let object = env
+        .find_serialized("scripts.assets")
+        .unwrap()
+        .object_ref(1)
+        .unwrap();
+    assert_eq!(object.parse_value()?, decoded);
+    assert!(object.as_mono_behaviour_head()?.get("health").is_none());
+    assert!(env.save_changed()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn retained_typetree_generator_attaches_to_files_loaded_later() {
     let (fixture, generated_tree) = v22_with_monobehaviour_and_script();
     let mut static_generator = crate::typetree_generator::StaticTypeTreeGenerator::new();

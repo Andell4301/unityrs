@@ -73,6 +73,7 @@ fn reusable_output_paths_preserve_each_exporters_extension_policy() {
         reusable_output_path(
             ClassIDType::TEXTURE2_D.value(),
             PathBuf::from("new/texture"),
+            Path::new("old/texture.png"),
         ),
         Some(PathBuf::from("new/texture.png"))
     );
@@ -80,16 +81,39 @@ fn reusable_output_paths_preserve_each_exporters_extension_policy() {
         reusable_output_path(
             ClassIDType::TEXTURE2_D.value(),
             PathBuf::from("new/texture.ktx"),
+            Path::new("old/texture.png"),
         ),
-        Some(PathBuf::from("new/texture.ktx"))
+        Some(PathBuf::from("new/texture.png"))
     );
+    for class in [ClassIDType::TEXTURE2_D, ClassIDType::SPRITE] {
+        let suggested = PathBuf::from("new/texture.JPEG");
+        assert_eq!(
+            reusable_output_path(
+                class.value(),
+                suggested.clone(),
+                Path::new("old/child_1.jpg")
+            ),
+            Some(suggested.clone())
+        );
+        assert!(
+            reusable_output_path(class.value(), suggested, Path::new("old/child_1.png")).is_none()
+        );
+    }
     assert_eq!(
-        reusable_output_path(ClassIDType::MESH.value(), PathBuf::from("new/mesh.fbx"),),
+        reusable_output_path(
+            ClassIDType::MESH.value(),
+            PathBuf::from("new/mesh.fbx"),
+            Path::new("old/mesh.obj")
+        ),
         Some(PathBuf::from("new/mesh.fbx"))
     );
     assert!(
-        reusable_output_path(ClassIDType::AUDIO_CLIP.value(), PathBuf::from("new/audio"),)
-            .is_none()
+        reusable_output_path(
+            ClassIDType::AUDIO_CLIP.value(),
+            PathBuf::from("new/audio"),
+            Path::new("old/audio.wav")
+        )
+        .is_none()
     );
     assert!(!object_output_can_be_reused(ClassIDType::SHADER.value()));
 }

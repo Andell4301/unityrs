@@ -25,6 +25,7 @@ pub enum FileKind {
 pub struct ResourceFile {
     pub(super) data: Arc<Vec<u8>>,
     pub(super) range: Range<usize>,
+    changed: bool,
 }
 
 impl ResourceFile {
@@ -32,6 +33,7 @@ impl ResourceFile {
         Self {
             range: 0..data.len(),
             data: Arc::new(data),
+            changed: false,
         }
     }
 
@@ -44,7 +46,11 @@ impl ResourceFile {
                 data.len()
             )));
         }
-        Ok(Self { data, range })
+        Ok(Self {
+            data,
+            range,
+            changed: false,
+        })
     }
 
     pub fn data(&self) -> &[u8] {
@@ -63,6 +69,11 @@ impl ResourceFile {
     pub fn set_data(&mut self, data: Vec<u8>) {
         self.range = 0..data.len();
         self.data = Arc::new(data);
+        self.changed = true;
+    }
+
+    pub fn is_changed(&self) -> bool {
+        self.changed
     }
 }
 

@@ -172,7 +172,9 @@ impl SerializedFile {
     }
 
     pub fn set_target_platform(&mut self, platform: impl Into<BuildTarget>) {
-        self.target_platform = platform.into();
+        let platform = platform.into();
+        self.metadata_changed |= self.target_platform != platform;
+        self.target_platform = platform;
     }
 
     /// Sets the effective engine version when the file's own metadata carries
@@ -232,8 +234,14 @@ impl SerializedFile {
         self.save()
     }
 
+    /// Include this file in [`crate::Environment::save_changed`] after editing
+    /// public metadata directly. Object replacements are tracked automatically.
+    pub fn mark_changed(&mut self) {
+        self.metadata_changed = true;
+    }
+
     pub fn is_changed(&self) -> bool {
-        self.objects.iter().any(ObjectInfo::is_changed)
+        self.metadata_changed || self.objects.iter().any(ObjectInfo::is_changed)
     }
 
     /// Serializes metadata and object data using the original format version.

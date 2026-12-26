@@ -23,8 +23,13 @@ use std::borrow::Cow;
 use tracing::warn;
 
 mod accessors;
+mod mono_behaviour;
+mod scene;
 mod texture;
 
+pub(crate) use mono_behaviour::is_base_monobehaviour_tree;
+pub use scene::{AnimatorData, TransformData};
+pub(crate) use scene::{component_pointer, component_records};
 pub use texture::Texture2DData;
 #[cfg(test)]
 use texture::borrow_optional_bytes;
@@ -203,6 +208,7 @@ impl MonoBehaviourData {
 
 pub struct GameObjectData {
     pub name: String,
+    /// Non-null path IDs. Use [`ObjectRef::component_pointers`] to retain file IDs.
     pub component_path_ids: Vec<i64>,
 }
 
@@ -237,27 +243,14 @@ fn collect_path_ids(value: &Value, out: &mut Vec<i64>) {
                 collect_path_ids(item, out);
             }
         }
-        Value::Object(map) => {
-            if let Some(pid) = map.get("m_PathID").and_then(|v| v.as_i64()) {
-                if pid != 0 {
-                    out.push(pid);
-                }
-                return;
-            }
-            for key in ["component", "m_Component", "data"] {
-                if let Some(child) = map.get(key) {
-                    collect_path_ids(child, out);
-                }
-            }
-        }
-        Value::Struct(_) => {
+        Value::Object(_) | Value::Struct(_) => {
             if let Some(pid) = value.get("m_PathID").and_then(Value::as_i64) {
                 if pid != 0 {
                     out.push(pid);
                 }
                 return;
             }
-            for key in ["component", "m_Component", "data"] {
+            for key in ["component", "m_Component", "second", "data"] {
                 if let Some(child) = value.get(key) {
                     collect_path_ids(child, out);
                 }

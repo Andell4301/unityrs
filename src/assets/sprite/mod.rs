@@ -17,6 +17,7 @@ use crate::version::UnityVersion;
 use image::{Rgba, RgbaImage};
 
 mod atlas;
+mod cache;
 mod geometry;
 mod pixels;
 mod raster;
@@ -24,7 +25,7 @@ mod render;
 mod values;
 
 pub use atlas::find_sprite_atlas_render_data;
-use atlas::{decode_and_render, resolve_sprite_atlas};
+pub(crate) use cache::SpriteTextureCache;
 use geometry::{
     axis_is_constant, coordinate_extent, decode_sprite_mesh, round_dimension, round_signed,
     triangle_points, triangle_positions,
@@ -78,31 +79,7 @@ pub fn extract_sprite_image<'a>(
     resources: Option<&ResourceStore>,
     limits: Limits,
 ) -> Result<RgbaImage> {
-    ensure_object(sprite, "Sprite")?;
-    let atlas = resolve_sprite_atlas(sprite, source, resolver, limits)?;
-    if let Some(atlas) = &atlas {
-        let render_key = required_field(sprite, "m_RenderDataKey")?;
-        let render_data = find_sprite_atlas_render_data(&atlas.value, render_key, limits)?;
-        decode_and_render(
-            sprite,
-            render_data,
-            atlas.file,
-            source,
-            resolver,
-            resources,
-            limits,
-        )
-    } else {
-        decode_and_render(
-            sprite,
-            required_field(sprite, "m_RD")?,
-            source,
-            source,
-            resolver,
-            resources,
-            limits,
-        )
-    }
+    SpriteTextureCache::default().extract(sprite, source, resolver, resources, limits)
 }
 
 /// Extracts a Sprite whose pointers are local to its asset file.

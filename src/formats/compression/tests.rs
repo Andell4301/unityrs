@@ -65,6 +65,29 @@ fn codecs_round_trip() {
 }
 
 #[test]
+fn high_compression_uses_level_nine_without_a_size_prefix() {
+    let mut data = Vec::new();
+    for i in 0..1000 {
+        data.extend_from_slice(
+            format!("assets/characters/{}/mesh_{}.asset\n", i % 73, i % 7).as_bytes(),
+        );
+    }
+    let expected = lz4::block::compress(
+        &data,
+        Some(lz4::block::CompressionMode::HIGHCOMPRESSION(9)),
+        false,
+    )
+    .unwrap();
+    let high = compress_block(&data, Compression::Lz4Hc).unwrap();
+    assert_eq!(high, expected);
+    assert!(high.len() < compress_block(&data, Compression::Lz4).unwrap().len());
+    assert_eq!(
+        decompress_block(&high, data.len(), Compression::Lz4, data.len()).unwrap(),
+        data
+    );
+}
+
+#[test]
 fn custom_registry_round_trips_raw_ids_and_overrides_builtins() {
     let mut codecs = CompressionCodecRegistry::new();
     codecs.register(37, XorCodec { chunk_size: 17 }).unwrap();

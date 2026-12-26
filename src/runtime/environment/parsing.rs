@@ -420,7 +420,7 @@ pub(super) fn parse_zip(
     let mut members = Vec::<(String, Vec<(usize, usize)>)>::new();
     let mut split_groups = HashMap::<String, usize>::new();
     for index in 0..archive.len() {
-        let file = archive.by_index(index)?;
+        let mut file = archive.by_index_raw(index)?;
         if file.name().len() > budget.limits.max_string_size {
             return Err(Error::limit(
                 "ZIP member name length",
@@ -440,6 +440,17 @@ pub(super) fn parse_zip(
         }
         if file.is_dir() {
             continue;
+        }
+        if file.compression() == zip::CompressionMethod::Lzma {
+            // Check the dictionary before zip initializes its LZMA decoder.
+            // Method 14 stores a two-byte version, a two-byte properties
+            // length, then the same five LZMA properties used by bundles.
+            let mut header = [0; 9];
+            file.read_exact(&mut header)?;
+            let [_, _, 5, 0, _, a, b, c, d] = header else {
+                return Err(Error::parse("invalid ZIP LZMA properties size"));
+            };
+            crate::compression::check_lzma_dictionary_size(u32::from_le_bytes([a, b, c, d]))?;
         }
 
         if let Some((base, part_index)) = logical_split_base_and_index(&name) {

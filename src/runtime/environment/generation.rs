@@ -1,11 +1,12 @@
 //! MonoBehaviour schema generation and script identity resolution.
 
 use super::{
-    Arc, CodecOptions, Environment, EnvironmentEntry, EnvironmentFile, Error,
-    GeneratedMonoBehaviourTypeTree, MonoScriptIdentity, ObjectInfo, PPtr, Result, SerializedFile,
-    TypeTree, TypeTreeGenerationFailure, TypeTreeGenerationReport, TypeTreeGenerator, UnityString,
-    Value, apply_fallback_version, deserialize_with_options, try_clone_environment_string,
+    Arc, Environment, EnvironmentEntry, EnvironmentFile, Error, GeneratedMonoBehaviourTypeTree,
+    MonoScriptIdentity, ObjectRef, Result, SerializedFile, TypeTree, TypeTreeGenerationFailure,
+    TypeTreeGenerationReport, TypeTreeGenerator, apply_fallback_version,
+    try_clone_environment_string,
 };
+use crate::object::is_base_monobehaviour_tree;
 
 pub(super) struct PendingGeneratedTypeTree {
     pub(super) file_ordinal: usize,
@@ -13,74 +14,6 @@ pub(super) struct PendingGeneratedTypeTree {
     pub(super) type_index: usize,
     pub(super) script: MonoScriptIdentity,
     pub(super) tree: TypeTree,
-}
-
-pub(super) fn resolve_monobehaviour_script_identity(
-    environment: &Environment,
-    file: &SerializedFile,
-    object: &ObjectInfo,
-) -> Result<MonoScriptIdentity> {
-    let tree = file
-        .type_tree(object)
-        .ok_or_else(|| Error::parse("MonoBehaviour object has no base TypeTree"))?;
-    let value = deserialize_with_options(
-        object.raw_data()?,
-        file.byte_order,
-        tree,
-        CodecOptions {
-            limits: file.limits(),
-            require_exact_consumption: false,
-            referenced_types: Some(file),
-        },
-    )?;
-    let pointer_value = value
-        .get("m_Script")
-        .ok_or_else(|| Error::parse("MonoBehaviour base schema has no m_Script"))?;
-    let pointer = PPtr::from_value(pointer_value)?;
-    let resolved = pointer.resolve(file, environment)?;
-    if resolved.info.class_id != crate::enums::ClassIDType::MONO_SCRIPT.value() {
-        return Err(Error::parse(format!(
-            "MonoBehaviour m_Script resolves to class {}, expected MonoScript",
-            resolved.info.class_id
-        )));
-    }
-    let script_value = resolved.file.read_object_info_value(resolved.info)?;
-    Ok(MonoScriptIdentity {
-        assembly_name: required_unity_string(&script_value, "m_AssemblyName")?,
-        namespace: optional_unity_string(&script_value, "m_Namespace")?,
-        class_name: required_unity_string(&script_value, "m_ClassName")?,
-    })
-}
-
-pub(super) fn required_unity_string(value: &Value, name: &str) -> Result<UnityString> {
-    value
-        .get(name)
-        .and_then(Value::as_unity_string)
-        .cloned()
-        .ok_or_else(|| Error::parse(format!("MonoScript has no string {name}")))
-}
-
-pub(super) fn optional_unity_string(value: &Value, name: &str) -> Result<UnityString> {
-    match value.get(name) {
-        Some(value) => value
-            .as_unity_string()
-            .cloned()
-            .ok_or_else(|| Error::parse(format!("MonoScript {name} is not a string"))),
-        None => Ok(UnityString::default()),
-    }
-}
-
-pub(super) fn is_base_monobehaviour_tree(tree: &TypeTree) -> bool {
-    let Some(root) = tree.root() else {
-        return true;
-    };
-    root.type_is("MonoBehaviour")
-        && root.children.iter().all(|child| {
-            matches!(
-                child.name_bytes(),
-                b"m_GameObject" | b"m_Enabled" | b"m_Script" | b"m_Name"
-            )
-        })
 }
 
 pub(super) fn push_type_tree_failure(
@@ -196,7 +129,8 @@ impl Environment {
                     continue;
                 }
 
-                let identity = match resolve_monobehaviour_script_identity(self, file, object) {
+                let reference = ObjectRef::new(object, file, None);
+                let identity = match reference.mono_script_identity(self) {
                     Ok(identity) => identity,
                     Err(error) => {
                         push_type_tree_failure(
@@ -209,21 +143,8 @@ impl Environment {
                         continue;
                     }
                 };
-                let version = file.unity_version.to_string_lossy();
-                match generator.generate(version.as_ref(), &identity, &file.limits()) {
-                    Ok(Some(tree)) if tree.nodes.len() == 1 => {
-                        if let Err(error) =
-                            crate::typetree_generator::validate_tree_limits(&tree, &file.limits())
-                        {
-                            push_type_tree_failure(
-                                &mut report,
-                                entry.name.as_str(),
-                                type_index,
-                                Some(identity),
-                                error.to_string(),
-                            )?;
-                            continue;
-                        }
+                match reference.generate_script_tree(&identity, generator) {
+                    Ok(Some(tree)) => {
                         pending.try_reserve(1).map_err(|_| Error::Allocation {
                             kind: "generated MonoBehaviour TypeTrees",
                             requested: pending.len().saturating_add(1),
@@ -239,16 +160,6 @@ impl Environment {
                             tree,
                         });
                     }
-                    Ok(Some(tree)) => push_type_tree_failure(
-                        &mut report,
-                        entry.name.as_str(),
-                        type_index,
-                        Some(identity),
-                        format!(
-                            "generated MonoBehaviour TypeTree has {} roots, expected one",
-                            tree.nodes.len()
-                        ),
-                    )?,
                     Ok(None) => push_type_tree_failure(
                         &mut report,
                         entry.name.as_str(),

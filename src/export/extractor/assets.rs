@@ -2,9 +2,9 @@
 
 use super::{
     AssetFilter, AudioClip, AudioDecoder, AudioOutputNaming, ClassIDType, DynamicObject,
-    Environment, Error, ExtractOptions, ObjectExport, ObjectRef, Path, PathBuf, ResolvedObject,
-    Result, asset_filter_includes, copy_bytes, encode_png, encode_pretty_json,
-    extract_dynamic_sprite_image, is_known_export_class, sanitize_export_name,
+    Environment, Error, ExtractOptions, ExtractionResources, ObjectExport, ObjectRef, Path,
+    PathBuf, ResolvedObject, Result, asset_filter_includes, copy_bytes, encode_image,
+    encode_pretty_json, is_known_export_class, sanitize_export_name,
     type_tree_contains_typeless_data, with_default_extension, with_replaced_extension,
 };
 
@@ -14,7 +14,7 @@ pub(super) fn export_object(
     resolved: ResolvedObject<'_>,
     suggested: PathBuf,
     options: ExtractOptions,
-    resources: &crate::resource::ResourceStore,
+    resources: &mut ExtractionResources,
     audio_decoder: Option<&dyn AudioDecoder>,
     filter: Option<&dyn AssetFilter>,
     source_name: &str,
@@ -22,7 +22,10 @@ pub(super) fn export_object(
 ) -> Result<ObjectExport> {
     let object = ObjectRef::new(resolved.info, resolved.file, None);
     let class_id = ClassIDType(resolved.info.class_id);
-    let limits = resolved.file.limits();
+    let mut limits = resolved.file.limits();
+    limits.max_decompressed_size = limits
+        .max_decompressed_size
+        .min(environment.limits().max_decompressed_size);
 
     if class_id == ClassIDType::GAME_OBJECT {
         // GameObjects organize exports; their components are exported separately.
@@ -115,26 +118,20 @@ pub(super) fn export_object(
         if texture2d_has_zero_width(value) {
             Vec::new()
         } else {
-            let image = object.decode_texture2d_from_value(value, Some(resources), true)?;
-            vec![(
-                with_default_extension(suggested, "png"),
-                encode_png(&image, limits)?,
-            )]
+            let image = object.decode_texture2d_from_value(value, Some(&resources.store), true)?;
+            vec![encode_image(suggested, image, limits)?]
         }
     } else if class_id == ClassIDType::SPRITE {
-        let image = extract_dynamic_sprite_image(
-            dynamic,
+        let image = resources.sprite_textures.extract(
+            value,
             resolved.file,
             Some(environment),
-            Some(resources),
+            Some(&resources.store),
             limits,
         )?;
-        vec![(
-            with_default_extension(suggested, "png"),
-            encode_png(&image, limits)?,
-        )]
+        vec![encode_image(suggested, image, limits)?]
     } else if class_id == ClassIDType::MESH {
-        let mesh = object.mesh_from_value_with_resources(value, resources)?;
+        let mesh = object.mesh_from_value_with_resources(value, &resources.store)?;
         vec![(
             with_default_extension(suggested, "obj"),
             mesh.export_obj(None)?.into_bytes(),
@@ -146,12 +143,17 @@ pub(super) fn export_object(
         )]
     } else if class_id == ClassIDType::AUDIO_CLIP {
         let clip = AudioClip::from_value(value)?;
-        match clip.samples(Some(resources), audio_decoder, true, resolved.file.limits()) {
+        match clip.samples(
+            Some(&resources.store),
+            audio_decoder,
+            true,
+            resolved.file.limits(),
+        ) {
             Ok(samples) => audio_outputs(suggested, samples, options.audio_output_naming)?,
             Err(Error::Unsupported(_))
                 if audio_decoder.is_none() && options.export_raw_audio_without_decoder =>
             {
-                let payload = clip.payload(Some(resources))?;
+                let payload = clip.payload(Some(&resources.store))?;
                 let mut data = Vec::new();
                 data.try_reserve_exact(payload.len())
                     .map_err(|_| Error::Allocation {

@@ -54,6 +54,27 @@ pub(super) fn merge_alpha_texture(
     let Some(alpha_texture) = alpha_texture else {
         return Ok(None);
     };
+    let mut merged = new_rgba_image(
+        texture.width(),
+        texture.height(),
+        limits,
+        "Sprite merged texture",
+    )?;
+    // An ImageBuffer may have spare bytes beyond the last pixel.
+    let source = texture
+        .as_raw()
+        .get(..merged.as_raw().len())
+        .ok_or_else(|| Error::parse("Sprite texture is truncated"))?;
+    merged.as_mut().copy_from_slice(source);
+    apply_alpha_texture(&mut merged, alpha_texture, limits)?;
+    Ok(Some(merged))
+}
+
+pub(super) fn apply_alpha_texture(
+    texture: &mut RgbaImage,
+    alpha_texture: &RgbaImage,
+    limits: Limits,
+) -> Result<()> {
     validate_existing_image(alpha_texture, limits, "Sprite alpha texture")?;
     if texture.dimensions() != alpha_texture.dimensions() {
         return Err(Error::parse(format!(
@@ -64,27 +85,10 @@ pub(super) fn merge_alpha_texture(
             alpha_texture.height()
         )));
     }
-    let mut merged = new_rgba_image(
-        texture.width(),
-        texture.height(),
-        limits,
-        "Sprite merged texture",
-    )?;
-    merged.as_mut().copy_from_slice(texture.as_raw());
-    for (pixel, alpha) in merged
-        .as_mut()
-        .chunks_exact_mut(4)
-        .zip(alpha_texture.as_raw().chunks_exact(4))
-    {
-        let [_, _, _, destination_alpha] = pixel else {
-            return Err(Error::parse("Sprite merged pixel is truncated"));
-        };
-        let source_alpha = alpha
-            .first()
-            .ok_or_else(|| Error::parse("Sprite alpha pixel is truncated"))?;
-        *destination_alpha = *source_alpha;
+    for (pixel, alpha) in texture.pixels_mut().zip(alpha_texture.pixels()) {
+        pixel[3] = alpha[0];
     }
-    Ok(Some(merged))
+    Ok(())
 }
 
 pub(super) fn crop_image(image: &RgbaImage, rect: PixelRect, limits: Limits) -> Result<RgbaImage> {

@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use crate::object::{component_pointer, component_records};
+
 use super::{
     AssetProvider, ClassIDType, DynamicObject, Error, ExportedTexture, HashMap, IndexMap, Limits,
     MaterialData, NameAllocator, PPtr, PathBuf, RendererExport, ResolvedAsset, Result, Value,
@@ -207,17 +209,9 @@ pub(super) fn find_mesh_filter<P>(
 where
     P: AssetProvider,
 {
-    let components = game_object
-        .value
-        .get_array("m_Component")
-        .ok_or_else(|| Error::parse("GameObject is missing m_Component"))?;
-    check_limit(
-        "GameObject component count",
-        components.len(),
-        limits.max_collection_len,
-    )?;
+    let components = component_records(&game_object.value, limits)?;
     let mut first_resolution_error = None;
-    for (index, component) in components.iter().enumerate() {
+    for (index, component) in components.enumerate() {
         let pointer = component_pointer(component).map_err(|error| {
             Error::parse(format!(
                 "GameObject component {index} has an invalid PPtr: {error}"
@@ -239,21 +233,6 @@ where
     } else {
         Err(Error::stream("MeshRenderer GameObject has no MeshFilter"))
     }
-}
-
-pub(super) fn component_pointer(value: &Value) -> Result<PPtr> {
-    if let Some(pointer) = PPtr::probe(value) {
-        return Ok(pointer);
-    }
-    if let Some((_, second)) = value.as_pair() {
-        return PPtr::from_value(second);
-    }
-    for key in ["component", "m_Component", "second"] {
-        if let Some(pointer) = value.get(key) {
-            return PPtr::from_value(pointer);
-        }
-    }
-    Err(Error::parse("component record has no PPtr"))
 }
 
 pub(super) fn first_submesh(renderer: &Value, limits: Limits) -> Result<usize> {

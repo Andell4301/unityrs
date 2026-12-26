@@ -1,9 +1,10 @@
 //! Host file loading, split groups and streaming bundle entry points.
 
+use super::util::read_bounded;
 use super::{
-    Arc, AssetBundleKey, CompressionCodecRegistry, Environment, EnvironmentEntry, EnvironmentFile,
-    Error, File, HashSet, Limits, LoadBudget, Path, PathBuf, Result, SeekableBundleParse, WalkDir,
-    display_file_name, display_relative_path, fs, parse_bundle_environment_file, parse_entry,
+    Arc, AssetBundleKey, CompressionCodecRegistry, Environment, EnvironmentEntry, Error, File,
+    HashSet, Limits, LoadBudget, Path, PathBuf, Read, Result, Seek, SeekFrom, SeekableBundleParse,
+    WalkDir, display_file_name, display_relative_path, parse_bundle_environment_file, parse_entry,
     parse_seekable_unityfs, read_file_bounded, reserve_vec, set_entry_dependency,
     split_base_and_index, split_part_path,
 };
@@ -13,6 +14,59 @@ pub(super) fn dependency_search_directory(path: &Path) -> PathBuf {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf()
+}
+
+fn parse_reader(
+    name: String,
+    mut reader: impl Read + Seek,
+    budget: &mut LoadBudget<'_>,
+) -> Result<EnvironmentEntry> {
+    let length = usize::try_from(reader.seek(SeekFrom::End(0))?)
+        .map_err(|_| Error::Overflow("file size"))?;
+    if length > budget.limits.max_input_size {
+        return Err(Error::limit(
+            "environment input file size",
+            length,
+            budget.limits.max_input_size,
+        ));
+    }
+    if name.len() > budget.limits.max_string_size {
+        return Err(Error::limit(
+            "environment file name length",
+            name.len(),
+            budget.limits.max_string_size,
+        ));
+    }
+    budget.ensure_can_charge(length, 0)?;
+    if length >= 8 && budget.asset_bundle_key.is_none() {
+        match parse_seekable_unityfs(
+            &mut reader,
+            budget.limits,
+            budget
+                .compression_codecs
+                .unwrap_or(&CompressionCodecRegistry::default()),
+        ) {
+            Ok(SeekableBundleParse::Parsed {
+                bundle,
+                physical_size,
+            }) => {
+                budget.charge(physical_size, 0)?;
+                let file = parse_bundle_environment_file(bundle, physical_size, 0, budget)?;
+                return Ok(EnvironmentEntry { name, file });
+            }
+            // Retry malformed headers through the buffered parser for
+            // consistent diagnostics. Never retry failed allocations.
+            Err(error @ Error::Allocation { .. }) => return Err(error),
+            Err(Error::Io(error)) if error.kind() != std::io::ErrorKind::UnexpectedEof => {
+                return Err(error.into());
+            }
+            Ok(SeekableBundleParse::BufferedFallback) | Err(_) => {}
+        }
+    }
+    reader.rewind()?;
+    let maximum = budget.limits.max_input_size.min(budget.remaining_bytes());
+    let data = read_bounded(reader, length, maximum)?;
+    parse_entry(name, data, 0, budget)
 }
 
 impl Environment {
@@ -136,161 +190,94 @@ impl Environment {
         self.loaded_nodes
     }
 
+    /// Loads a seekable stream from byte zero. See [`Self::add_reader`].
+    pub fn from_reader(reader: impl Read + Seek) -> Result<Self> {
+        Self::from_reader_with_limits(reader, Limits::default())
+    }
+
+    pub fn from_reader_with_limits(reader: impl Read + Seek, limits: Limits) -> Result<Self> {
+        Self::from_named_reader_with_limits("memory", reader, limits)
+    }
+
+    /// Loads a seekable stream with a name for detection and resource lookup.
+    pub fn from_named_reader(name: impl Into<String>, reader: impl Read + Seek) -> Result<Self> {
+        Self::from_named_reader_with_limits(name, reader, Limits::default())
+    }
+
+    pub fn from_named_reader_with_limits(
+        name: impl Into<String>,
+        reader: impl Read + Seek,
+        limits: Limits,
+    ) -> Result<Self> {
+        let mut environment = Self::with_limits(limits);
+        environment.add_reader(name, reader)?;
+        Ok(environment)
+    }
+
+    /// Adds a file from a seekable stream, starting at byte zero regardless
+    /// of its current position. The reader is not retained or restored.
+    ///
+    /// Ordinary UnityFS bundles are decoded block by block. Other formats,
+    /// keyed loads and custom codecs use a bounded in-memory buffer.
+    pub fn add_reader(&mut self, name: impl Into<String>, reader: impl Read + Seek) -> Result<()> {
+        let name = name.into();
+        self.add_root(
+            false,
+            |_| Ok(()),
+            |budget| parse_reader(name, reader, budget),
+        )
+    }
+
     /// Adds a file and parses any nested supported containers.
     pub fn add_bytes(&mut self, name: impl Into<String>, data: Vec<u8>) -> Result<()> {
-        self.add_bytes_with_dependency(name.into(), data, false)
+        self.add_root(
+            false,
+            |_| Ok(()),
+            |budget| parse_entry(name.into(), data, 0, budget),
+        )
     }
 
     pub(super) fn add_dependency_bytes(&mut self, name: String, data: Vec<u8>) -> Result<()> {
-        self.add_bytes_with_dependency(name, data, true)
+        self.add_root(
+            true,
+            |_| Ok(()),
+            |budget| parse_entry(name, data, 0, budget),
+        )
     }
 
-    pub(super) fn add_bytes_with_dependency(
+    // Keep tentative charges local until both parsing and schema generation
+    // succeed, including when a stream requires buffered fallback.
+    pub(super) fn add_root(
         &mut self,
-        name: String,
-        data: Vec<u8>,
         is_dependency: bool,
+        validate: impl FnOnce(&Self) -> Result<()>,
+        parse: impl FnOnce(&mut LoadBudget<'_>) -> Result<EnvironmentEntry>,
     ) -> Result<()> {
-        let previous_entry_count = self.entries.len();
-        let previous_loaded_bytes = self.loaded_bytes;
-        let previous_loaded_nodes = self.loaded_nodes;
-        let parse_result = {
-            let mut budget = LoadBudget {
-                limits: self.limits,
-                loaded_bytes: &mut self.loaded_bytes,
-                loaded_nodes: &mut self.loaded_nodes,
-                asset_bundle_key: self.asset_bundle_key,
-                compression_codecs: self.compression_codecs.as_ref(),
-            };
-            parse_entry(name, data, 0, &mut budget)
-        };
-        let mut entry = match parse_result {
-            Ok(entry) => entry,
-            Err(error) => {
-                self.loaded_bytes = previous_loaded_bytes;
-                self.loaded_nodes = previous_loaded_nodes;
-                return Err(error);
-            }
-        };
+        let mut loaded_bytes = self.loaded_bytes;
+        let mut loaded_nodes = self.loaded_nodes;
+        let mut entry = parse(&mut LoadBudget {
+            limits: self.limits,
+            loaded_bytes: &mut loaded_bytes,
+            loaded_nodes: &mut loaded_nodes,
+            asset_bundle_key: self.asset_bundle_key,
+            compression_codecs: self.compression_codecs.as_ref(),
+        })?;
         set_entry_dependency(&mut entry, is_dependency);
-        if let Err(error) = reserve_vec(&mut self.entries, 1, "environment root entries") {
-            self.loaded_bytes = previous_loaded_bytes;
-            self.loaded_nodes = previous_loaded_nodes;
+        reserve_vec(&mut self.entries, 1, "environment root entries")?;
+        self.entries.push(entry);
+        if let Err(error) = validate(self) {
+            self.entries.pop();
             return Err(error);
         }
-        self.entries.push(entry);
         if let Some(generator) = self.type_tree_generator.as_ref().map(Arc::clone)
             && let Err(error) = self.populate_monobehaviour_type_trees(generator.as_ref())
         {
-            self.entries.truncate(previous_entry_count);
-            self.loaded_bytes = previous_loaded_bytes;
-            self.loaded_nodes = previous_loaded_nodes;
+            self.entries.pop();
             return Err(error);
         }
+        self.loaded_bytes = loaded_bytes;
+        self.loaded_nodes = loaded_nodes;
         Ok(())
-    }
-
-    /// Tries the low-memory parser for one ordinary host-file UnityFS bundle.
-    /// Returns `Ok(false)` when the existing byte-buffered path is required.
-    fn try_add_seekable_unityfs(&mut self, name: String, path: &Path) -> Result<bool> {
-        if self.asset_bundle_key.is_some()
-            || self
-                .compression_codecs
-                .as_ref()
-                .is_some_and(|codecs| !codecs.is_empty())
-        {
-            return Ok(false);
-        }
-
-        let metadata_len =
-            usize::try_from(fs::metadata(path)?.len()).map_err(|_| Error::Overflow("file size"))?;
-        if metadata_len > self.limits.max_input_size {
-            return Err(Error::limit(
-                "environment input file size",
-                metadata_len,
-                self.limits.max_input_size,
-            ));
-        }
-        // Preserve parse_entry's validation and error ordering for unusual
-        // host filenames by leaving them on the established buffered path.
-        if name.len() > self.limits.max_string_size {
-            return Ok(false);
-        }
-        let previous_entry_count = self.entries.len();
-        let previous_loaded_bytes = self.loaded_bytes;
-        let previous_loaded_nodes = self.loaded_nodes;
-        let parse_result = (|| -> Result<Option<EnvironmentFile>> {
-            let mut budget = LoadBudget {
-                limits: self.limits,
-                loaded_bytes: &mut self.loaded_bytes,
-                loaded_nodes: &mut self.loaded_nodes,
-                asset_bundle_key: self.asset_bundle_key,
-                compression_codecs: self.compression_codecs.as_ref(),
-            };
-            let mut source = File::open(path)?;
-            // Match parse_entry by enforcing the aggregate byte and node
-            // budgets before allocating the decompressed bundle storage.
-            budget.charge(metadata_len, 0)?;
-            let parsed = match parse_seekable_unityfs(
-                &mut source,
-                budget.limits,
-                &CompressionCodecRegistry::default(),
-            ) {
-                // Compatibility errors retry through the established
-                // byte-buffered implementation. An allocation failure must
-                // not trigger another large attempt.
-                Err(error @ Error::Allocation { .. }) => return Err(error),
-                Err(_) => return Ok(None),
-                Ok(parsed) => parsed,
-            };
-            match parsed {
-                SeekableBundleParse::Parsed {
-                    bundle,
-                    physical_size,
-                } => {
-                    if physical_size > metadata_len {
-                        budget.charge_expansion(physical_size - metadata_len)?;
-                    } else {
-                        *budget.loaded_bytes = budget
-                            .loaded_bytes
-                            .checked_sub(metadata_len - physical_size)
-                            .ok_or(Error::Overflow("environment expanded byte count"))?;
-                    }
-                    parse_bundle_environment_file(bundle, physical_size, 0, &mut budget).map(Some)
-                }
-                SeekableBundleParse::BufferedFallback => Ok(None),
-            }
-        })();
-        let mut entry = match parse_result {
-            Ok(Some(file)) => EnvironmentEntry { name, file },
-            Ok(None) => {
-                self.loaded_bytes = previous_loaded_bytes;
-                self.loaded_nodes = previous_loaded_nodes;
-                return Ok(false);
-            }
-            Err(error) => {
-                self.entries.truncate(previous_entry_count);
-                self.loaded_bytes = previous_loaded_bytes;
-                self.loaded_nodes = previous_loaded_nodes;
-                return Err(error);
-            }
-        };
-        set_entry_dependency(&mut entry, false);
-        if let Err(error) = reserve_vec(&mut self.entries, 1, "environment root entries") {
-            self.loaded_bytes = previous_loaded_bytes;
-            self.loaded_nodes = previous_loaded_nodes;
-            return Err(error);
-        }
-        self.entries.push(entry);
-        if let Some(generator) = self.type_tree_generator.as_ref().map(Arc::clone)
-            && let Err(error) = self.populate_monobehaviour_type_trees(generator.as_ref())
-        {
-            self.entries.truncate(previous_entry_count);
-            self.loaded_bytes = previous_loaded_bytes;
-            self.loaded_nodes = previous_loaded_nodes;
-            return Err(error);
-        }
-        Ok(true)
     }
 
     /// Adds a file, split group, or directory to this environment.
@@ -306,11 +293,14 @@ impl Environment {
                 return self.load_split_base(&base, name);
             }
             let name = display_file_name(path)?;
-            if self.try_add_seekable_unityfs(name.clone(), path)? {
-                return Ok(());
-            }
-            let data = read_file_bounded(path, self.limits.max_input_size)?;
-            return self.add_bytes(name, data);
+            return match self.add_reader(name.clone(), File::open(path)?) {
+                // Some virtual files are reported as regular files but cannot
+                // seek. Preserve the host loader's bounded sequential fallback.
+                Err(Error::Io(_)) => {
+                    self.add_bytes(name, read_file_bounded(path, self.limits.max_input_size)?)
+                }
+                result => result,
+            };
         }
 
         if split_part_path(path, 0).is_file() || split_part_path(path, 1).is_file() {

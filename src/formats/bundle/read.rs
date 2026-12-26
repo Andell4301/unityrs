@@ -372,6 +372,7 @@ fn parse_file_system(
         },
         limits,
         compression_codecs: codecs.clone(),
+        header_changed: false,
         original_signature_bytes: None,
         original_unity_version_bytes: None,
         original_unity_revision_bytes: None,

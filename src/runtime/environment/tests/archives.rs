@@ -349,3 +349,43 @@ fn rejects_unsafe_zip_paths() {
         ));
     }
 }
+
+// Produced with Python's zipfile.ZIP_LZMA (method 14). The Rust zip
+// writer does not support this method.
+const LZMA_ZIP: &[u8] = b"\
+        \x50\x4b\x03\x04\x3f\x00\x02\x00\x0e\x00\x00\x00\x21\x00\x4c\x2e\
+        \x6e\x94\x25\x00\x00\x00\xf0\x00\x00\x00\x06\x00\x00\x00\x61\x2e\
+        \x72\x65\x73\x53\x09\x04\x05\x00\x5d\x00\x00\x80\x00\x00\x2a\x9b\
+        \x89\x27\x78\x60\x5d\xcc\x8e\x37\x01\x09\xd3\xd8\x51\x35\x3c\x56\
+        \x7b\x58\xc5\x23\xff\xfe\x60\xa8\x00\x50\x4b\x01\x02\x3f\x03\x3f\
+        \x00\x02\x00\x0e\x00\x00\x00\x21\x00\x4c\x2e\x6e\x94\x25\x00\x00\
+        \x00\xf0\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x80\x01\x00\x00\x00\x00\x61\x2e\x72\x65\x73\x53\x50\x4b\x05\
+        \x06\x00\x00\x00\x00\x01\x00\x01\x00\x34\x00\x00\x00\x49\x00\x00\
+        \x00\x00\x00";
+
+#[test]
+fn zip_lzma_members_can_be_read_and_repacked() {
+    let env = Environment::from_bytes(LZMA_ZIP.to_vec()).unwrap();
+    for parsed in [&env, &Environment::from_bytes(env.save().unwrap()).unwrap()] {
+        assert_eq!(
+            parsed.find_resource("a.resS").unwrap().data(),
+            b"Unity resource ".repeat(16)
+        );
+    }
+}
+
+#[test]
+fn zip_lzma_checks_the_dictionary_before_decoding() {
+    let mut data = LZMA_ZIP.to_vec();
+    // Local header, filename, LZMA version, properties length and first property.
+    let offset = 30 + b"a.resS".len() + 5;
+    data[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        Environment::from_bytes(data),
+        Err(Error::LimitExceeded {
+            kind: "LZMA dictionary size",
+            ..
+        })
+    ));
+}

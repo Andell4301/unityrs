@@ -63,7 +63,8 @@ pub use mesh::{
     export_mesh_obj, parse_mesh,
 };
 pub use object::{
-    FontData, GameObjectData, MonoBehaviourData, ObjectRef, TextAssetData, Texture2DData,
+    AnimatorData, FontData, GameObjectData, MonoBehaviourData, ObjectRef, TextAssetData,
+    Texture2DData, TransformData,
 };
 pub use packed::PackedBitVector;
 pub use reference::{ExternalResolver, PPtr, ResolvedObject};

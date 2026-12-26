@@ -78,11 +78,8 @@ pub(super) fn streamed_resource_candidates(
             .checked_add(suffix.len())
             .ok_or(Error::Overflow("streamed resource filename"))?;
         if length > limits.max_string_size {
-            return Err(Error::limit(
-                "streamed resource filename",
-                length,
-                limits.max_string_size,
-            ));
+            // An optional alias may be longer than the requested name.
+            continue;
         }
         let mut candidate = Vec::new();
         candidate

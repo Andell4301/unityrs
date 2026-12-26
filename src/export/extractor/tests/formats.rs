@@ -1,4 +1,5 @@
-use image::ImageEncoder;
+use image::codecs::png::PngEncoder;
+use image::{ImageEncoder, ImageFormat, Rgba, RgbaImage};
 
 use super::*;
 
@@ -128,7 +129,7 @@ fn borrowed_json_matches_materialized_unity_value_conversion() {
 }
 
 #[test]
-fn exact_capacity_png_output_is_byte_identical_to_standard_encoding() {
+fn default_output_is_byte_identical_to_standard_png_encoding() {
     let image = image::RgbaImage::from_fn(257, 129, |x, y| {
         image::Rgba([
             x.wrapping_mul(17) as u8,
@@ -147,7 +148,86 @@ fn exact_capacity_png_output_is_byte_identical_to_standard_encoding() {
         )
         .unwrap();
 
-    assert_eq!(encode_png(&image, Limits::default()).unwrap(), expected);
+    let (path, encoded) = encode_image("picture".into(), image, Limits::default()).unwrap();
+    assert_eq!(path, Path::new("picture.png"));
+    assert_eq!(encoded, expected);
+}
+
+#[test]
+fn image_outputs_match_their_extensions() {
+    let image = RgbaImage::from_fn(9, 5, |x, y| Rgba([x as u8, y as u8, 200, 255]));
+    for (extension, format) in [
+        ("PNG", ImageFormat::Png),
+        ("tga", ImageFormat::Tga),
+        ("bmp", ImageFormat::Bmp),
+        ("gIf", ImageFormat::Gif),
+        ("jpeg", ImageFormat::Jpeg),
+        ("jpg", ImageFormat::Jpeg),
+        ("webp", ImageFormat::WebP),
+        ("tif", ImageFormat::Tiff),
+        ("tiff", ImageFormat::Tiff),
+        ("qoi", ImageFormat::Qoi),
+    ] {
+        let requested = PathBuf::from(format!("Assets/sub/texture.{extension}"));
+        let (path, bytes) =
+            encode_image(requested.clone(), image.clone(), Limits::default()).unwrap();
+        assert_eq!(path, requested);
+        let decoded = image::load_from_memory_with_format(&bytes, format)
+            .unwrap()
+            .to_rgba8();
+        if format == ImageFormat::Jpeg {
+            assert_eq!(decoded.dimensions(), image.dimensions());
+            assert!(decoded.get_pixel(0, 0)[2].abs_diff(200) < 10);
+        } else {
+            assert_eq!(decoded, image, "{extension}");
+        }
+    }
+}
+
+#[test]
+fn unknown_image_extensions_are_replaced_with_png() {
+    let image = RgbaImage::from_pixel(1, 1, Rgba([13, 37, 90, 121]));
+    for name in ["icon.dds", "icon.asset", "icon.", "icon.ktx"] {
+        let (path, bytes) = encode_image(name.into(), image.clone(), Limits::default()).unwrap();
+        assert_eq!(path, Path::new("icon.png"));
+        assert_eq!(image::guess_format(&bytes).unwrap(), ImageFormat::Png);
+        assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgba8(), image);
+    }
+}
+
+#[test]
+fn image_export_enforces_input_and_encoded_size_including_trailers() {
+    let image = RgbaImage::from_pixel(1, 1, Rgba([100, 110, 120, 255]));
+    let mut limits = Limits {
+        max_decompressed_size: 3,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        encode_image("x.png".into(), image.clone(), limits),
+        Err(Error::LimitExceeded {
+            actual: 4,
+            limit: 3,
+            ..
+        })
+    ));
+    for name in [
+        "x.png", "x.gif", "x.tga", "x.bmp", "x.jpg", "x.tiff", "x.webp", "x.qoi",
+    ] {
+        let (_, bytes) = encode_image(name.into(), image.clone(), Limits::default()).unwrap();
+        limits.max_decompressed_size = bytes.len();
+        assert_eq!(
+            encode_image(name.into(), image.clone(), limits).unwrap().1,
+            bytes
+        );
+        limits.max_decompressed_size -= 1;
+        assert!(
+            matches!(
+                encode_image(name.into(), image.clone(), limits),
+                Err(Error::LimitExceeded { .. })
+            ),
+            "{name}"
+        );
+    }
 }
 
 #[test]

@@ -122,6 +122,8 @@ pub struct WebFile {
     pub signature: String,
     pub compression: WebCompression,
     pub entries: Vec<WebFileEntry>,
+    original_compression: WebCompression,
+    signature_changed: bool,
     limits: Limits,
     original_signature_bytes: Option<Vec<u8>>,
 }
@@ -240,6 +242,8 @@ impl WebFile {
         Ok(Self {
             signature,
             compression,
+            original_compression: compression,
+            signature_changed: false,
             entries,
             limits,
             original_signature_bytes,
@@ -251,6 +255,8 @@ impl WebFile {
         Self {
             signature: DEFAULT_SIGNATURE.to_owned(),
             compression: WebCompression::None,
+            original_compression: WebCompression::None,
+            signature_changed: false,
             entries,
             limits: Limits::default(),
             original_signature_bytes: None,
@@ -264,8 +270,13 @@ impl WebFile {
 
     /// Sets the signature and drops any preserved raw bytes.
     pub fn set_signature(&mut self, signature: impl Into<String>) {
+        self.signature_changed = true;
         self.signature = signature.into();
         self.original_signature_bytes = None;
+    }
+
+    pub(crate) fn header_changed(&self) -> bool {
+        self.signature_changed || self.compression != self.original_compression
     }
 
     /// Finds the last matching path.

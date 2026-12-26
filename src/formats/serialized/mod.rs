@@ -157,6 +157,7 @@ pub struct SerializedFile {
     /// distinguish assets the caller loaded from ones pulled in only to
     /// satisfy an external reference.
     pub is_dependency: bool,
+    metadata_changed: bool,
     source: Arc<Vec<u8>>,
     source_range: Range<usize>,
     limits: Limits,

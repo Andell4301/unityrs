@@ -27,6 +27,10 @@ pub(super) fn reserve_vec<T>(
 pub(super) fn read_file_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     let metadata = path.metadata()?;
     let declared = usize::try_from(metadata.len()).map_err(|_| Error::Overflow("file size"))?;
+    read_bounded(File::open(path)?, declared, maximum)
+}
+
+pub(super) fn read_bounded(reader: impl Read, declared: usize, maximum: usize) -> Result<Vec<u8>> {
     if declared > maximum {
         return Err(Error::limit(
             "environment input file size",
@@ -38,7 +42,7 @@ pub(super) fn read_file_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>> 
     let mut data = Vec::new();
     reserve_vec(&mut data, declared, "environment input file")?;
     let limit = u64::try_from(maximum).unwrap_or(u64::MAX).saturating_add(1);
-    File::open(path)?.take(limit).read_to_end(&mut data)?;
+    reader.take(limit).read_to_end(&mut data)?;
     if data.len() > maximum {
         return Err(Error::limit(
             "environment input file size",

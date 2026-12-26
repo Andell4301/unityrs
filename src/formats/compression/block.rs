@@ -106,7 +106,17 @@ pub fn compress_block(data: &[u8], compression: Compression) -> Result<Vec<u8>> 
     match compression {
         Compression::None => try_copy_bytes(data, "uncompressed block"),
         Compression::Lzma => compress_unity_lzma(data, false),
-        Compression::Lz4 | Compression::Lz4Hc => {
+        Compression::Lz4Hc => {
+            // Unity stores the raw block length separately. Match UnityPy's
+            // level 9, leaving the regular LZ4 preset on the fast encoder.
+            let capacity = lz4::block::compress_bound(data.len())?;
+            let mut output = try_zeroed_bytes(capacity, "LZ4HC compressed output")?;
+            let mode = lz4::block::CompressionMode::HIGHCOMPRESSION(9);
+            let written = lz4::block::compress_to_buffer(data, Some(mode), false, &mut output)?;
+            output.truncate(written);
+            Ok(output)
+        }
+        Compression::Lz4 => {
             let maximum_size = data
                 .len()
                 .checked_mul(110)

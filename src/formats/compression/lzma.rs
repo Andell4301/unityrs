@@ -158,7 +158,7 @@ pub(super) fn decompress_unity_lzma_reader_into_named<R: Read>(
     )
 }
 
-fn check_lzma_dictionary_size(dictionary_size: u32) -> Result<()> {
+pub(crate) fn check_lzma_dictionary_size(dictionary_size: u32) -> Result<()> {
     let dictionary_size_usize =
         usize::try_from(dictionary_size).map_err(|_| Error::Overflow("LZMA dictionary size"))?;
     // Small outputs can still declare an 8 MiB dictionary, so cap dictionary

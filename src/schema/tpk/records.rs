@@ -6,7 +6,7 @@ use crate::limits::Limits;
 use crate::reader::Reader;
 use std::collections::HashMap;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum TpkCommonStrings {
     V1 {
         versions: Vec<(u64, u8)>,
@@ -136,7 +136,7 @@ pub(super) fn select_version<T>(entries: &[(u64, T)], requested: Option<u64>) ->
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct TpkClassInformation {
     pub(super) id: i32,
     pub(super) versions: Vec<(u64, Option<TpkUnityClass>)>,
@@ -175,7 +175,7 @@ impl TpkClassInformation {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct TpkUnityClass {
     #[allow(dead_code)]
     pub(super) name: u16,
@@ -215,7 +215,7 @@ impl TpkUnityClass {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct TpkUnityNode {
     pub(super) type_name: u16,
     pub(super) name: u16,

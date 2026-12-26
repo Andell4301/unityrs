@@ -1,5 +1,7 @@
 use super::*;
 
+mod scene;
+
 fn rgba32_two_mip_texture(image_data: Vec<u8>) -> Texture2DData {
     Texture2DData {
         name: "mips".to_owned(),

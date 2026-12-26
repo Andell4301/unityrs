@@ -356,15 +356,19 @@ pub(super) fn commit_writable_cab_external(
     plan: &WritableCabPlan,
     external: Option<FileIdentifier>,
 ) -> Result<()> {
-    if !plan.add_external {
+    if !plan.add_external && !plan.create_resource {
         return Ok(());
     }
-    let external = external.ok_or_else(|| Error::stream("writable CAB external disappeared"))?;
     let serialized = entries
         .get_mut(plan.serialized_index)
         .and_then(|entry| entry.file.as_serialized_mut())
         .ok_or_else(|| Error::stream("writable CAB SerializedFile disappeared before commit"))?;
-    serialized.externals.push(external);
+    if plan.add_external {
+        let external =
+            external.ok_or_else(|| Error::stream("writable CAB external disappeared"))?;
+        serialized.externals.push(external);
+    }
+    serialized.mark_changed();
     Ok(())
 }
 
